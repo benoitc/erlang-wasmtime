@@ -40,8 +40,8 @@ function neither lists. Update both together.
 | `wasm_actor` | `wasmtime_actor` | done |
 | `wasm_script_worker`: `run`, `submit`, `await`, `cancel`, `start_link`, `stop`, `default_limits` | `wasmtime_script_worker` | done |
 | `wasm_script_worker`: `channel_write` | `wasmtime_script_worker` | done |
-| `wasm_script_worker`: `cleanup_stats`, `cleanup_requests` | same | phase 5 |
-| `wasm_worker_error` | `wasmtime_worker_error` | done; kinds `no_reaper`, `cleanup_saturated`, `unauthorised`, `request_finished` come with phase 5 |
+| `wasm_script_worker`: `cleanup_stats`, `cleanup_requests` | `wasmtime_script_worker` | done; no journal, retries or registered actions |
+| `wasm_worker_error` | `wasmtime_worker_error` | done; kinds `cleanup_saturated` done; `no_reaper`, `unauthorised`, `request_finished` refused with registered actions |
 | `wasm_worker_adapter` | `wasmtime_worker_adapter` | done; WASI is in `options` |
 | `wasm_javascript_command`, `wasm_python_command` | `wasmtime_*_command` | done |
 | `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |

@@ -30,6 +30,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Serving HTTP | `wasmtime_wasi_preview2:run_serve/3` (and preview3's): one request to a `wasi:http` handler, 0.2 or 0.3, with trailers and a bounded response body; full builds with this project's patches (`features/0`, `wasi_http_serve`) |
 | HTTP transport | `http_transport => Module` (`wasmtime_http_transport`) sends a component's outgoing requests after the grant check, with `http_tls` passed to it; full builds with this project's patches (`features/0`, `wasi_http_transport`) |
 | HTTP listener | `wasmtime_http_listener`: an HTTP/1.1 server answering each request with a handler component, 0.3 responses streamed, request size, time and connection limits; full builds with this project's patches |
+| Cleanup | after the answer, bounded node-wide (`cleanup_saturated`, `cleanup_stats/0`, `cleanup_requests/0`); directories of a dead worker or an earlier run removed |
 | Snapshot adapters | `wasmtime_javascript`, `wasmtime_lua`, `wasmtime_python`: the interpreter started once, restored per request; images shared between workers; a result channel; heap floors; `restore_ahead` |
 | Component limits | `resource_limit` (host and WASI resource handles), `transfer_limit` (bytes copied to the host per call), `http_max_body_bytes` (8 MiB by default), `http_max_field_bytes` |
 | Host functions in a dedicated process | `host => Pid` at instantiate, `handle_host_call/2` in that process |
@@ -220,11 +221,11 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
   cannot represent them. erlang_wasm passes streams and futures.
 - **`preinit/3` for components.** Core modules only; componentize-py
   pre-initializes what it builds.
-- **The reaper.** erlang_wasm journals every request so a restarted node
-  removes what a crashed one left, and bounds cleanup work. Here a
-  request's directory is removed by its worker when the request ends; a
-  node crash leaves it. `cleanup_stats/0` and `cleanup_requests/0` do not
-  exist.
+- **Cleanup actions and a journal.** erlang_wasm lets an adapter register
+  actions to run at cleanup, journals them so a restarted node replays them,
+  and retries a failed cleanup. Here cleanup is `cleanup/1` and the removal of
+  the request's directory, once, and the kinds `no_reaper`, `unauthorised` and
+  `request_finished` do not exist.
 - **Other script worker options.** The conformance kit module is
   erlang_wasm's and has no counterpart yet. `compiled => true` is refused:
   Wasmtime compiles every module.

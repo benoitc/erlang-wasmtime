@@ -31,6 +31,7 @@ See [scripting](scripting.md) for the options and what is not here.
 -export([start_link/2, start_link/3, stop/1]).
 -export([submit/2, submit/3, await/3, cancel/2, run/2, run/3]).
 -export([default_limits/0, roots/0, channel_write/2]).
+-export([cleanup_stats/0, cleanup_requests/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 %% The ceilings a worker starts with, over wasmtime_limits:untrusted/0.
@@ -206,6 +207,19 @@ the request with `kind => result_limit`.
 channel_write(Channel, Data) -> wasmtime_worker_run:channel_write(Channel, Data).
 
 -doc """
+How many requests the node is running or still has to clean up, `live`,
+`queued` and `running`, the `capacity` past which `submit` answers
+`cleanup_saturated`, and how many cleanups `failed`. Empty without the
+application.
+""".
+-spec cleanup_stats() -> map().
+cleanup_stats() -> wasmtime_worker_reaper:stats().
+
+-doc "Each request not yet cleaned up, with its directory's name and worker.".
+-spec cleanup_requests() -> [map()].
+cleanup_requests() -> wasmtime_worker_reaper:requests().
+
+-doc """
 The directories request files go under, by name: `scratch_roots` from the
 application environment, or one directory in the user cache that only this
 node uses.
@@ -372,8 +386,7 @@ trusted(_Opts) -> false.
 handle_call({submit, _Request, _Pid}, _From, #state{ref = Ref} = W) when Ref =/= undefined ->
     {reply, {error, wasmtime_worker_error:worker(busy, ~"a request is running", #{})}, W};
 handle_call({submit, Request, Pid}, _From, W) ->
-    {reply, {ok, Ref}, W1} = start_request(Request, Pid, W),
-    {reply, {ok, Ref}, W1};
+    start_request(Request, Pid, W);
 handle_call({await, Ref, Token}, _From, #state{done_ref = Ref, waiter = undefined} = W) ->
     {reply, {outcome, W#state.done_outcome}, W#state{waiter = {replied, Token}}};
 handle_call({await, Ref, Token}, From, #state{ref = Ref, waiter = undefined} = W) ->
@@ -447,9 +460,26 @@ timed_out(Limits) -> wasmtime_worker_run:timed_out(Limits).
 
 %% An outcome nobody awaited is dropped when the next request comes.
 start_request(Request, Pid, W0) ->
-    #state{adapter = Adapter, artifact = Artifact, limits = Limits} = W = forget_done(W0),
-    Ref = make_ref(),
+    W = forget_done(W0),
     {Dir, Ahead, W1} = next(W),
+    case wasmtime_worker_reaper:reserve(Dir) of
+        {error, _} = Error ->
+            _ = discard(Ahead, Dir),
+            {reply, Error, W1};
+        _ ->
+            run_request(Request, Pid, Dir, Ahead, W1)
+    end.
+
+discard({ready, Inst, _}, Dir) ->
+    ok = wasmtime:destroy(Inst),
+    file:del_dir_r(Dir);
+discard(_, _) ->
+    ok.
+
+run_request(
+    Request, Pid, Dir, Ahead, #state{adapter = Adapter, artifact = Artifact, limits = Limits} = W
+) ->
+    Ref = make_ref(),
     {Deadline, Timer} = deadline(maps:get(timeout, Limits)),
     Worker = self(),
     Job = #{
@@ -465,9 +495,10 @@ start_request(Request, Pid, W0) ->
     },
     {Runner, RMon} = spawn_opt(
         fun() -> wasmtime_worker_run:run(Worker, Ref, Job) end,
-        [monitor | heap(W#state.floor, Limits)]
+        %% linked: a killed worker takes its runner with it
+        [link, monitor | heap(W#state.floor, Limits)]
     ),
-    {reply, {ok, Ref}, W1#state{
+    {reply, {ok, Ref}, W#state{
         ref = Ref,
         runner = Runner,
         rmon = RMon,
@@ -482,14 +513,15 @@ start_request(Request, Pid, W0) ->
 next(#state{shape = off} = W) ->
     {request_dir(W), off, W};
 next(#state{ahead = {ready, Inst, Shape, Dir}} = W) ->
+    %% the request's now
+    ok = wasmtime_worker_reaper:forget(Dir),
     {Dir, {ready, Inst, Shape}, W#state{ahead = none}};
 next(W) ->
     Idle = drop_ahead(W),
     {request_dir(Idle), none, Idle}.
 
 request_dir(#state{root = Root}) ->
-    Id = binary:encode_hex(crypto:strong_rand_bytes(12), lowercase),
-    filename:join(Root, <<"req-", Id/binary>>).
+    filename:join(Root, wasmtime_worker_reaper:name()).
 
 %% Restore the next request's instance, once the shape of one is known.
 restore_next(#state{shape = Shape, ahead = none, snapshot = #{image := Image}} = W) when
@@ -497,6 +529,7 @@ restore_next(#state{shape = Shape, ahead = none, snapshot = #{image := Image}} =
 ->
     Token = make_ref(),
     Dir = request_dir(W),
+    _ = wasmtime_worker_reaper:watch(Dir),
     {Pid, Mon} = wasmtime_worker_ahead:build(Token, Image, Shape, Dir),
     W#state{ahead = {building, Token, Pid, Mon, Dir}};
 restore_next(W) ->
@@ -508,6 +541,7 @@ ready({error, Reason}, Dir, W) ->
     %% the next request restores as usual and says why, if it fails too
     logger:warning("restore_ahead failed: ~0P", [Reason, 20]),
     _ = file:del_dir_r(Dir),
+    ok = wasmtime_worker_reaper:forget(Dir),
     W#state{ahead = none}.
 
 %% Give up what was restored, or is being, and remove its directory.
@@ -519,10 +553,12 @@ drop_ahead(#state{ahead = {building, _, Pid, Mon, Dir}} = W) ->
         {'DOWN', Mon, process, Pid, _} -> ok
     end,
     _ = file:del_dir_r(Dir),
+    ok = wasmtime_worker_reaper:forget(Dir),
     W#state{ahead = none};
 drop_ahead(#state{ahead = {ready, Inst, _, Dir}} = W) ->
     ok = wasmtime:destroy(Inst),
     _ = file:del_dir_r(Dir),
+    ok = wasmtime_worker_reaper:forget(Dir),
     W#state{ahead = none}.
 
 forget_done(#state{done_ref = undefined} = W) ->
@@ -570,16 +606,33 @@ finish(Outcome, #state{ref = Ref, waiter = Waiter} = W0) ->
 clean(#state{adapter = Adapter, astate = AState, dir = Dir, timer = Timer, smon = SMon} = W) ->
     _ = Timer =:= undefined orelse erlang:cancel_timer(Timer, [{async, true}, {info, false}]),
     _ = SMon =:= undefined orelse demonitor(SMon, [flush]),
-    case AState of
-        {state, State} ->
-            try
-                Adapter:cleanup(State)
-            catch
-                Class:Reason ->
-                    logger:warning("~p:cleanup/1 failed: ~p:~p", [Adapter, Class, Reason])
-            end;
-        none ->
-            ok
-    end,
-    _ = Dir =:= undefined orelse file:del_dir_r(Dir),
+    Cleanup =
+        case AState of
+            {state, State} -> {Adapter, State};
+            none -> none
+        end,
+    _ = Dir =:= undefined orelse removed(Dir, Cleanup),
     W#state{timer = undefined, smon = undefined, dir = undefined, astate = none}.
+
+%% The reaper's work once the request is answered; this worker's without it.
+removed(Dir, Cleanup) ->
+    case wasmtime_worker_reaper:clean(Dir, Cleanup) of
+        ok ->
+            ok;
+        unavailable ->
+            _ =
+                case Cleanup of
+                    none ->
+                        ok;
+                    {Adapter, State} ->
+                        try
+                            Adapter:cleanup(State)
+                        catch
+                            Class:Reason ->
+                                logger:warning("~p:cleanup/1 failed: ~p:~p", [
+                                    Adapter, Class, Reason
+                                ])
+                        end
+                end,
+            file:del_dir_r(Dir)
+    end.

@@ -47,10 +47,10 @@ execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Requ
     {Spec, AState} =
         case Adapter:prepare(Request, Artifact, Env) of
             {ok, S, A} ->
-                Worker ! {prepared, Ref, A},
+                prepared_state(Worker, Ref, Job, A),
                 {S, A};
             {error, Error, A} ->
-                Worker ! {prepared, Ref, A},
+                prepared_state(Worker, Ref, Job, A),
                 refuse(Error)
         end,
     Inst = instantiate(Spec, Made),
@@ -61,6 +61,12 @@ execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Requ
     after
         wasmtime:destroy(Inst)
     end.
+
+%% What cleanup/1 is to get, to the worker and to the reaper, which has it
+%% even if the worker dies.
+prepared_state(Worker, Ref, #{adapter := Adapter, dir := Dir}, State) ->
+    ok = wasmtime_worker_reaper:prepared(Dir, Adapter, State),
+    Worker ! {prepared, Ref, State}.
 
 -spec refuse(term()) -> no_return().
 refuse(Error) -> throw({outcome, {error, Error}}).

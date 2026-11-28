@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Breaking: a script worker's request is cleaned up after it is answered, not
+  before. Too many waiting cleanups refuse new requests with
+  `cleanup_saturated`, and `cleanup_stats/0` shows them.
+- Request directories left by a worker that was killed, or by an earlier run
+  of the node, are now removed.
 - Script workers can start an interpreter once and restore it for each
   request, with erlang_wasm's `javascript`, `lua` and `python` adapters, which
   take a fraction of a millisecond per request for QuickJS and Lua. With

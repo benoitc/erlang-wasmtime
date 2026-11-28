@@ -13,6 +13,11 @@ init([]) ->
     ok = wasmtime_actor_registry:new_table(),
     Children = [
         #{id => Module, start => {Module, start_link, []}}
-     || Module <- [wasmtime_module_cache, wasmtime_actor_registry, wasmtime_worker_images]
+     || Module <- [
+            wasmtime_module_cache,
+            wasmtime_actor_registry,
+            wasmtime_worker_images,
+            wasmtime_worker_reaper
+        ]
     ],
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10}, Children}}.

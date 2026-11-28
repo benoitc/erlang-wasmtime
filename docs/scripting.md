@@ -147,6 +147,7 @@ Every failure is `{error, #{class, kind, msg, ctx}}`
 | `worker` | `insufficient_limit` | the request needs more than the worker's limits; `ctx.limit` names it |
 | `worker` | `busy` | the worker is running another request |
 | `worker` | `crashed` | the adapter crashed |
+| `worker` | `cleanup_saturated` | too many requests are waiting to be cleaned up |
 | `runtime` | `runtime_failure` | a trap or a link error; the runtime's error is in `ctx.error` |
 
 ## Set the limits
@@ -175,10 +176,34 @@ An adapter never raises a limit for you: a request that needs more answers
 [{erlang_wasmtime, [{scratch_roots, #{scratch => "/var/lib/myapp/scratch"}}]}].
 ```
 
-Each request gets a directory `req-...` under the root, removed when the
-request ends, whatever its outcome. Without `scratch_roots` the root is a
+Each request gets a directory `req-...` under the root. Once the request is
+answered, whatever its outcome, the adapter's `cleanup/1` runs and the
+directory is removed, in the background. Without `scratch_roots` the root is a
 directory in the user cache that only this node uses. A worker picks a root
 with `root => Name`.
+
+When the application starts, it removes the request directories an earlier
+run of the node left in the configured roots, after a crash for instance. So
+give each node its own roots, and set `scratch_roots` in production: the
+default directory of a run that crashed is never looked at again.
+
+The cleanups are bounded for the whole node:
+
+```erlang
+[{erlang_wasmtime, [{reaper_options, #{
+    max_cleanup_jobs => 8,       %% at once
+    cleanup_queue_len => 256,    %% waiting
+    cleanup_timeout => 30_000    %% each, in milliseconds
+}}]}].
+```
+
+A cleanup past `cleanup_timeout` is killed and its directory removed without
+it. When as many requests as `max_cleanup_jobs` and `cleanup_queue_len`
+together are running or waiting to be cleaned, `submit` answers
+`kind => cleanup_saturated`; try again later.
+`wasmtime_script_worker:cleanup_stats/0` shows how close you are, and
+`cleanup_requests/0` which requests are waiting and for which worker. Without
+the `erlang_wasmtime` application, each worker cleans up before it answers.
 
 ## Run several at once
 
@@ -228,9 +253,6 @@ without `stdout` and `stderr`, which the worker captures.
 - A script that floods its output runs to its deadline; the answer is then
   `timeout`, not `output_limit`. `output_limit` is for a script that ended
   after writing too much.
-- A node that crashes during a request leaves that request's directory.
-  Nothing sweeps it at the next start: empty the root yourself if that
-  matters. erlang_wasm's reaper and its journal are not ported.
 - The JavaScript bootstrap is written for wasmedge-quickjs, which imports
   WasmEdge's socket functions; the adapter binds them to functions that
   answer `ENOSYS`.

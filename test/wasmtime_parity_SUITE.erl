@@ -248,7 +248,7 @@ manifest() ->
             {here, wasmtime_script_worker}},
         {wasm_script_worker, [{channel_write, 2}], {here, wasmtime_script_worker}},
         {wasm_script_worker, [{cleanup_requests, 0}, {cleanup_stats, 0}],
-            {phase, 5, wasmtime_script_worker}},
+            {here, wasmtime_script_worker}},
         {wasm_worker_error,
             [
                 {adapter, 3},

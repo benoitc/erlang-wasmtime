@@ -8,6 +8,7 @@
 %%   mount => read | write  the `ro` mount's mode
 %%   notify => pid()        told `{prepared, Dir}` and `{cleaned, Dir}`
 %%   raise => prepare | decode | cleanup   a callback that crashes
+%%   cleanup_sleep => Ms   how long cleanup/1 takes
 -module(wasmtime_test_adapter).
 -behaviour(wasmtime_worker_adapter).
 
@@ -115,6 +116,7 @@ decode(#{outcome := trapped, error := Error}, _State) ->
 cleanup(#{raise := cleanup}) ->
     error(cleanup_crashed);
 cleanup(State) ->
+    timer:sleep(maps:get(cleanup_sleep, State, 0)),
     notify(State, cleaned),
     ok.
 

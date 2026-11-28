@@ -400,6 +400,8 @@ A value type, spelled as erlang_wasm does. A reference to a concrete
     snapshotable => boolean(),
     host_timeout => timeout(),
     host => pid(),
+    %% restore/3: what the image was captured under
+    compatibility_key => term(),
     resource_limit => non_neg_integer() | infinity,
     transfer_limit => non_neg_integer() | infinity,
     stream => pid(),

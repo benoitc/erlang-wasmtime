@@ -8,6 +8,13 @@
 %%   mount => read | write  the `ro` mount's mode
 %%   notify => pid()        told `{prepared, Dir}` and `{cleaned, Dir}`
 %%   raise => prepare | decode | cleanup   a callback that crashes
+%%   cleanup_sleep => Ms   how long cleanup/1 takes
+%%   cleanup_marker => Path   written by cleanup/1
+%%   write_mount => true   the `ro` mount is writable
+%%   stage_probe => {Mount, [{Path, Bytes}]}   staged one by one, answering
+%%     #{probe => [ok | Kind]}
+%%   empty => true         an execution spec that runs nothing
+%%   continue => true      classify/2 goes on past a failed call
 -module(wasmtime_test_adapter).
 -behaviour(wasmtime_worker_adapter).
 
@@ -66,7 +73,7 @@ requirements(Request, _Artifact) when is_map(Request) ->
         request_bytes => 0,
         staged_bytes => lists:sum([iolist_size(B) || {_, B} <- Files]),
         staged_files => length(Files),
-        mounts => #{ro => #{guest_path => ~"/", mode => maps:get(mount, Request, read)}}
+        mounts => #{ro => #{guest_path => ~"/", mode => mode(Request)}}
     },
     {ok, maps:merge(Base, maps:get(needs, Request, #{}))};
 requirements(_Request, _Artifact) ->
@@ -75,25 +82,46 @@ requirements(_Request, _Artifact) ->
 prepare(#{raise := prepare}, _Artifact, _Env) ->
     error(prepare_crashed);
 prepare(Request, #{module := Module}, #{stage := Stage, mounts := #{ro := #{host_dir := Dir}}}) ->
-    State = Request#{dir => Dir},
+    Probed = probed(Stage, Request),
+    State = Probed#{dir => Dir},
     notify(State, prepared),
     case stage_all(Stage, maps:get(files, Request, [])) of
         ok ->
             Calls =
-                [maps:get(call, Request, {~"echo", [1]})] ++
-                    [C || {then, C} <- maps:to_list(Request)],
+                case Request of
+                    #{empty := true} ->
+                        [];
+                    _ ->
+                        [maps:get(call, Request, {~"echo", [1]})] ++
+                            [C || {then, C} <- maps:to_list(Request)]
+                end,
             {ok,
                 #{
                     mode => reactor,
                     module => Module,
                     imports => #{bindings => #{}},
-                    options => #{wasi => #{dirs => [{~"/", Dir, maps:get(mount, Request, read)}]}},
+                    options => #{wasi => #{dirs => [{~"/", Dir, mode(Request)}]}},
                     invoke => [{call, Name, Args} || {Name, Args} <- Calls]
                 },
                 State};
         {error, Error} ->
             {error, Error, State}
     end.
+
+mode(#{write_mount := true}) -> write;
+mode(Request) -> maps:get(mount, Request, read).
+
+probed(Stage, #{stage_probe := {Mount, Writes}} = Request) ->
+    Outcomes = [
+        case Stage(Mount, Path, Bytes) of
+            ok -> ok;
+            {error, #{kind := Kind}} -> Kind
+        end
+     || {Path, Bytes} <- Writes
+    ],
+    Request#{probe => Outcomes};
+probed(_, Request) ->
+    Request.
 
 stage_all(_Stage, []) ->
     ok;
@@ -105,6 +133,8 @@ stage_all(Stage, [{Path, Bytes} | Rest]) ->
 
 decode(_Result, #{raise := decode}) ->
     error(decode_crashed);
+decode(_Result, #{probe := Outcomes}) ->
+    {ok, #{probe => Outcomes}};
 decode(#{outcome := returned, values := Values, channels := #{stdout := Out}}, _State) ->
     {ok, #{values => Values, stdout => Out}};
 decode(#{outcome := exited, exit := Code}, _State) ->
@@ -115,6 +145,11 @@ decode(#{outcome := trapped, error := Error}, _State) ->
 cleanup(#{raise := cleanup}) ->
     error(cleanup_crashed);
 cleanup(State) ->
+    timer:sleep(maps:get(cleanup_sleep, State, 0)),
+    case State of
+        #{cleanup_marker := Marker} -> ok = file:write_file(Marker, ~"cleaned");
+        _ -> ok
+    end,
     notify(State, cleaned),
     ok.
 
@@ -138,9 +173,22 @@ conformance_fixtures(_Artifact) ->
             runaway => #{call => {~"spin", []}},
             state_change => #{call => {~"bump", []}}
         },
-        by_capability => #{}
+        by_capability => #{
+            stage_probe => #{},
+            cleanup_marker => #{},
+            %% 80 bytes on stdout
+            framed_stream => #{call => {~"print", [5]}},
+            classify_stop => #{call => {~"boom", []}, then => {~"echo", [1]}},
+            classify_continue => #{
+                call => {~"boom", []}, then => {~"echo", [1]}, continue => true
+            },
+            invoke_once => #{call => {~"exit", [3]}},
+            invoke_twice => #{call => {~"exit", [3]}, then => {~"print", [1]}},
+            empty_invoke => #{empty => true}
+        }
     }.
 
 classify({ok, _}, _State) -> continue;
+classify({error, _}, #{continue := true}) -> continue;
 classify({error, #{ctx := #{wasi_exit := Code}}}, _State) -> {stop, {exited, Code}};
 classify({error, _}, _State) -> {stop, trapped}.

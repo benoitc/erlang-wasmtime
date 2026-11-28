@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `wasmtime_adapter_conformance` checks that a worker adapter behaves as the
+  worker expects.
+- A rewritten staged file now counts once against the staging limits, and an
+  adapter that asks to run nothing gets an error.
+- Breaking: a script worker's request is cleaned up after it is answered, not
+  before. Too many waiting cleanups refuse new requests with
+  `cleanup_saturated`, and `cleanup_stats/0` shows them.
+- Request directories left by a worker that was killed, or by an earlier run
+  of the node, are now removed.
+- Script workers can start an interpreter once and restore it for each
+  request, with erlang_wasm's `javascript`, `lua` and `python` adapters, which
+  take a fraction of a millisecond per request for QuickJS and Lua. With
+  `restore_ahead` a request does not wait for its restore.
 - `wasmtime_http_listener` serves HTTP/1.1 with a component, streaming WASI
   0.3 responses as the guest writes them.
 - You can send a component's outgoing HTTP requests with your own module

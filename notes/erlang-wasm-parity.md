@@ -39,12 +39,13 @@ function neither lists. Update both together.
 | `wasm_instance_worker` | `wasmtime_instance_worker` | done |
 | `wasm_actor` | `wasmtime_actor` | done |
 | `wasm_script_worker`: `run`, `submit`, `await`, `cancel`, `start_link`, `stop`, `default_limits` | `wasmtime_script_worker` | done |
-| `wasm_script_worker`: `channel_write`, `cleanup_stats`, `cleanup_requests` | same | phase 5 |
-| `wasm_worker_error` | `wasmtime_worker_error` | done; kinds `result_limit`, `no_reaper`, `cleanup_saturated`, `unauthorised`, `request_finished` come with phase 5 |
-| `wasm_worker_adapter` | `wasmtime_worker_adapter` | done; `snapshot_capability`, `defaults` in phase 5 |
+| `wasm_script_worker`: `channel_write` | `wasmtime_script_worker` | done |
+| `wasm_script_worker`: `cleanup_stats`, `cleanup_requests` | `wasmtime_script_worker` | done; no journal, retries or registered actions |
+| `wasm_worker_error` | `wasmtime_worker_error` | done; kinds `cleanup_saturated` done; `no_reaper`, `unauthorised`, `request_finished` refused with registered actions |
+| `wasm_worker_adapter` | `wasmtime_worker_adapter` | done; WASI is in `options` |
 | `wasm_javascript_command`, `wasm_python_command` | `wasmtime_*_command` | done |
-| `wasm_javascript`, `wasm_python`, `wasm_lua` | same | phase 5 |
-| `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | phase 5 |
+| `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |
+| `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | done; cases about the journal, registered actions and a suspended reaper left out |
 | `wasm_jit`, `wasm_code_cache`, `wasm_async`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); streams phase 6; shared memory phase 7 |
 
 ## Options
@@ -93,7 +94,7 @@ runs the same failing calls on both runtimes.
    and HTTP. The fast path for `list<u8>` is refused: it needs changes in
    Wasmtime itself.
 4. Done: serving HTTP, the transport and the listener.
-5. Workers: reactor snapshot adapters, `restore_ahead`, reaper (with the
-   sweep of leftover request directories), result channel, conformance kit.
+5. Done: snapshot adapters, `restore_ahead`, the reaper (without journal,
+   retries or registered actions), the result channel and the conformance kit.
 6. Patch batch C: streams and futures.
 7. `wasi_nn`, unversioned imports, spikes.

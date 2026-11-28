@@ -221,8 +221,8 @@ the_request_directory_is_removed(Config) ->
     receive
         {cleaned, Dir} -> ok
     end,
-    false = filelib:is_dir(Dir),
-    false = filelib:is_dir(filename:dirname(Dir)),
+    ok = gone(Dir),
+    ok = gone(filename:dirname(Dir)),
     true = lists:prefix(proplists:get_value(scratch, Config), binary_to_list(Dir)),
     ok = ?W:stop(W).
 
@@ -239,7 +239,7 @@ cleanup_runs_whatever_happens(_) ->
             {cleaned, Dir} -> ok
         after 5000 -> ct:fail({no_cleanup, Request})
         end,
-        false = filelib:is_dir(Dir)
+        ok = gone(Dir)
     end,
     Check(W, #{call => {~"boom", []}}, fun({error, #{kind := runtime_failure}}) -> ok end),
     Check(Short, #{call => {~"spin", []}}, fun({error, #{kind := timeout}}) -> ok end),
@@ -250,6 +250,20 @@ cleanup_runs_whatever_happens(_) ->
     {ok, _} = ?W:run(W, #{raise => cleanup}),
     {ok, _} = ?W:run(W, #{}),
     ok = ?W:stop(W).
+
+%% The directory goes once the request is answered.
+gone(Dir) -> gone(Dir, 500).
+
+gone(Dir, 0) ->
+    ct:fail({still_there, Dir});
+gone(Dir, Tries) ->
+    case filelib:is_dir(Dir) of
+        false ->
+            ok;
+        true ->
+            timer:sleep(10),
+            gone(Dir, Tries - 1)
+    end.
 
 staging_is_bounded(_) ->
     W = start(#{limits => #{max_staged_bytes => 10, max_staged_files => 2}}),

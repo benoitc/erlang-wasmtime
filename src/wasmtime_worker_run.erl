@@ -43,6 +43,7 @@ execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Requ
     Needs = ok_or_stop(Adapter:requirements(Request, Artifact)),
     ok = admit(Needs, Job),
     Env = environment(Needs, Job),
+    Made = Job#{worker => Worker, ref => Ref, mounts => maps:keys(maps:get(mounts, Env))},
     {Spec, AState} =
         case Adapter:prepare(Request, Artifact, Env) of
             {ok, S, A} ->
@@ -52,7 +53,7 @@ execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Requ
                 Worker ! {prepared, Ref, A},
                 refuse(Error)
         end,
-    Inst = instantiate(Spec, Job),
+    Inst = instantiate(Spec, Made),
     try
         Result = invoke(maps:get(invoke, Spec), Inst, Adapter, AState, Job, []),
         Written = channels(Inst, Spec, Job),
@@ -183,15 +184,15 @@ instantiate(
     ),
     case {maps:get(mode, Spec), maps:get(snapshot, Job)} of
         {reactor, #{module := Module} = Snapshot} ->
-            restore(Snapshot, Counted, Options);
+            restore(Snapshot, Counted, Options, Job);
         _ ->
+            ok = discard(Job),
             ok_or_refuse(wasmtime:instantiate(Module, Counted, Options))
     end.
 
-restore(#{image := Image, version := Version, post_restore := Restored}, Imports, Options) ->
-    Inst = ok_or_refuse(
-        wasmtime:restore(Image, Imports, Options#{compatibility_key => Version})
-    ),
+restore(#{image := Image, version := Version, post_restore := Restored}, Imports, Options0, Job) ->
+    Options = Options0#{compatibility_key => Version},
+    Inst = restored(Image, Imports, Options, Job),
     #{module := Module} = wasmtime:snapshot_info(Image),
     case Restored(Inst, #{module => Module, version => Version}) of
         ok ->
@@ -200,6 +201,28 @@ restore(#{image := Image, version := Version, post_restore := Restored}, Imports
             ok = wasmtime:destroy(Inst),
             refuse(Error)
     end.
+
+%% The instance restored ahead when it is what this request would restore,
+%% else one restored now. With `restore_ahead`, the worker learns what to
+%% restore next.
+restored(Image, Imports, Options, #{ahead := off}) ->
+    ok_or_refuse(wasmtime:restore(Image, Imports, Options));
+restored(Image, Imports, Options, #{ahead := Ahead, dir := Dir, mounts := Mounts} = Job) ->
+    #{worker := Worker, ref := Ref} = Job,
+    Shape = wasmtime_worker_ahead:shape(Options, Imports, Mounts, Dir),
+    Worker ! {shape, Ref, Shape},
+    case Ahead of
+        {ready, Inst, Shape} ->
+            ok = wasmtime_worker_ahead:forward(Imports),
+            Inst;
+        _ ->
+            ok = discard(Job),
+            ok_or_refuse(wasmtime:restore(Image, Imports, Options))
+    end.
+
+%% An instance restored ahead that this request cannot use.
+discard(#{ahead := {ready, Inst, _}}) -> wasmtime:destroy(Inst);
+discard(_) -> ok.
 
 ok_or_refuse({ok, Inst}) -> Inst;
 ok_or_refuse({error, Error}) -> refuse(wasmtime_worker_error:runtime(Error)).

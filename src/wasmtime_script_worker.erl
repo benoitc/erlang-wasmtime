@@ -59,6 +59,13 @@ See [scripting](scripting.md) for the options and what is not here.
     snapshot = none :: none | map(),
     %% the heap floor of a request's runner, 0 for none
     floor = 0 :: non_neg_integer(),
+    %% `restore_ahead`: off, or what to restore, learned from the last
+    %% request, and the instance restored while idle with its directory
+    shape = off :: off | unknown | map(),
+    ahead = none ::
+        none
+        | {building, reference(), pid(), reference(), binary()}
+        | {ready, wasmtime:instance(), map(), binary()},
     %% in flight, at most one
     ref :: undefined | reference(),
     runner :: undefined | pid(),
@@ -97,6 +104,12 @@ it. `capture_timeout` (60 s) bounds the capture. `runner_min_heap_words` and
 capture, the adapter's own when left out; a floor over half of
 `max_heap_words` is not applied. `compiled => true` is refused: Wasmtime
 always compiles.
+
+`restore_ahead => true`, for an adapter with a snapshot, restores the next
+request's instance while the worker is idle, into the directory that request
+will use. What to restore is learned from the request before, so the first
+request, and one that needs another configuration, restore as usual. An idle
+worker then holds an instance.
 
 Refused with `{error, {unknown_root, Root, Known}}` for a root the node
 does not have, `{error, {invalid_limits, Keys}}` for limits that cannot
@@ -244,7 +257,8 @@ init({Adapter, Opts}) ->
             trusted = trusted(Opts),
             root = Dir,
             snapshot = Snapshot,
-            floor = maps:get(runner_min_heap_words, Floors)
+            floor = maps:get(runner_min_heap_words, Floors),
+            shape = ahead_of(Adapter, Opts, Snapshot)
         }}
     else
         {error, {invalid_limits, _} = Bad} -> {stop, Bad};
@@ -255,6 +269,14 @@ init({Adapter, Opts}) ->
         Roots when is_map(Roots) -> {stop, {unknown_root, Root, maps:keys(Roots)}}
     end.
 
+ahead_of(Adapter, #{restore_ahead := true}, none) ->
+    logger:warning("~p: restore_ahead needs an adapter with a snapshot", [Adapter]),
+    off;
+ahead_of(_, #{restore_ahead := true}, _) ->
+    unknown;
+ahead_of(_, _, _) ->
+    off.
+
 options(Opts) ->
     Words = fun(N) -> is_integer(N) andalso N >= 0 end,
     Checks = [
@@ -262,6 +284,7 @@ options(Opts) ->
             (false) -> true;
             (_) -> false
         end},
+        {restore_ahead, fun is_boolean/1},
         {capture_timeout, fun(T) -> T =:= infinity orelse (is_integer(T) andalso T > 0) end},
         {runner_min_heap_words, Words},
         {capture_min_heap_words, Words}
@@ -381,6 +404,13 @@ handle_cast({consumed, Ref, Token}, #state{done_ref = Ref, waiter = {_, Token}} 
 handle_cast(_Msg, W) ->
     {noreply, W}.
 
+handle_info({shape, Ref, Shape}, #state{ref = Ref} = W) ->
+    {noreply, W#state{shape = Shape}};
+handle_info({ahead, Token, Result}, #state{ahead = {building, Token, _, Mon, Dir}} = W) ->
+    demonitor(Mon, [flush]),
+    {noreply, ready(Result, Dir, W)};
+handle_info({'DOWN', Mon, process, _, Reason}, #state{ahead = {building, _, _, Mon, Dir}} = W) ->
+    {noreply, ready({error, Reason}, Dir, W)};
 handle_info({prepared, Ref, AState}, #state{ref = Ref} = W) ->
     {noreply, W#state{astate = {state, AState}}};
 handle_info({outcome, Ref, Outcome}, #state{ref = Ref} = W) ->
@@ -402,10 +432,11 @@ handle_info({'DOWN', Mon, process, _, _}, #state{smon = Mon, ref = Ref} = W) whe
 handle_info(_Info, W) ->
     {noreply, W}.
 
-terminate(_Reason, #state{ref = undefined}) ->
+terminate(_Reason, #state{ref = undefined} = W) ->
+    _ = drop_ahead(W),
     ok;
 terminate(_Reason, W) ->
-    _ = clean(stop_runner(W)),
+    _ = drop_ahead(clean(stop_runner(W))),
     ok.
 
 %% ----------------------------------------------------------------- request
@@ -418,8 +449,7 @@ timed_out(Limits) -> wasmtime_worker_run:timed_out(Limits).
 start_request(Request, Pid, W0) ->
     #state{adapter = Adapter, artifact = Artifact, limits = Limits} = W = forget_done(W0),
     Ref = make_ref(),
-    Id = binary:encode_hex(crypto:strong_rand_bytes(12), lowercase),
-    Dir = filename:join(W#state.root, <<"req-", Id/binary>>),
+    {Dir, Ahead, W1} = next(W),
     {Deadline, Timer} = deadline(maps:get(timeout, Limits)),
     Worker = self(),
     Job = #{
@@ -430,13 +460,14 @@ start_request(Request, Pid, W0) ->
         trusted => W#state.trusted,
         dir => Dir,
         deadline => Deadline,
-        snapshot => W#state.snapshot
+        snapshot => W#state.snapshot,
+        ahead => Ahead
     },
     {Runner, RMon} = spawn_opt(
         fun() -> wasmtime_worker_run:run(Worker, Ref, Job) end,
         [monitor | heap(W#state.floor, Limits)]
     ),
-    {reply, {ok, Ref}, W#state{
+    {reply, {ok, Ref}, W1#state{
         ref = Ref,
         runner = Runner,
         rmon = RMon,
@@ -445,6 +476,54 @@ start_request(Request, Pid, W0) ->
         dir = Dir,
         astate = none
     }}.
+
+%% The next request's directory, and what was restored into it ahead: off
+%% without `restore_ahead`, none when nothing is ready.
+next(#state{shape = off} = W) ->
+    {request_dir(W), off, W};
+next(#state{ahead = {ready, Inst, Shape, Dir}} = W) ->
+    {Dir, {ready, Inst, Shape}, W#state{ahead = none}};
+next(W) ->
+    Idle = drop_ahead(W),
+    {request_dir(Idle), none, Idle}.
+
+request_dir(#state{root = Root}) ->
+    Id = binary:encode_hex(crypto:strong_rand_bytes(12), lowercase),
+    filename:join(Root, <<"req-", Id/binary>>).
+
+%% Restore the next request's instance, once the shape of one is known.
+restore_next(#state{shape = Shape, ahead = none, snapshot = #{image := Image}} = W) when
+    is_map(Shape)
+->
+    Token = make_ref(),
+    Dir = request_dir(W),
+    {Pid, Mon} = wasmtime_worker_ahead:build(Token, Image, Shape, Dir),
+    W#state{ahead = {building, Token, Pid, Mon, Dir}};
+restore_next(W) ->
+    W.
+
+ready({ok, Inst}, Dir, #state{shape = Shape} = W) ->
+    W#state{ahead = {ready, Inst, Shape, Dir}};
+ready({error, Reason}, Dir, W) ->
+    %% the next request restores as usual and says why, if it fails too
+    logger:warning("restore_ahead failed: ~0P", [Reason, 20]),
+    _ = file:del_dir_r(Dir),
+    W#state{ahead = none}.
+
+%% Give up what was restored, or is being, and remove its directory.
+drop_ahead(#state{ahead = none} = W) ->
+    W;
+drop_ahead(#state{ahead = {building, _, Pid, Mon, Dir}} = W) ->
+    exit(Pid, kill),
+    receive
+        {'DOWN', Mon, process, Pid, _} -> ok
+    end,
+    _ = file:del_dir_r(Dir),
+    W#state{ahead = none};
+drop_ahead(#state{ahead = {ready, Inst, _, Dir}} = W) ->
+    ok = wasmtime:destroy(Inst),
+    _ = file:del_dir_r(Dir),
+    W#state{ahead = none}.
 
 forget_done(#state{done_ref = undefined} = W) ->
     W;
@@ -484,7 +563,9 @@ finish(Outcome, #state{ref = Ref, waiter = Waiter} = W0) ->
             _ ->
                 undefined
         end,
-    W#state{ref = undefined, done_ref = Ref, done_outcome = Outcome, waiter = Waiter1}.
+    restore_next(W#state{
+        ref = undefined, done_ref = Ref, done_outcome = Outcome, waiter = Waiter1
+    }).
 
 clean(#state{adapter = Adapter, astate = AState, dir = Dir, timer = Timer, smon = SMon} = W) ->
     _ = Timer =:= undefined orelse erlang:cancel_timer(Timer, [{async, true}, {info, false}]),

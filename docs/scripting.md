@@ -74,6 +74,19 @@ Entry = ~"import worker\nworker.set_entry(lambda c: c['value'] + 1)\n",
 {ok, #{result := 42}} = wasmtime_script_worker:run(E, #{context => #{~"value" => 41}}).
 ```
 
+With `restore_ahead => true`, the worker restores the next request's
+instance while it is idle, so a request does not wait for its restore:
+
+```erlang
+{ok, W} = wasmtime_script_worker:start_link(wasmtime_lua, #{
+    path => "lua_reactor.wasm", restore_ahead => true
+}).
+```
+
+The instance is restored into the next request's directory, with what the
+request before was made with: the first request, and one an adapter
+configures differently, restore as usual. An idle worker holds that instance.
+
 `runner_min_heap_words` and `capture_min_heap_words` give the process of a
 request, and of the capture, a heap floor; each adapter has its own default,
 and a floor over half of `max_heap_words` is not applied.

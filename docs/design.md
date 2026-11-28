@@ -463,6 +463,13 @@ shared temporary one, since what is in them is read before the snapshot.
 A request restores the image with its own imports and directories, in the
 capture's order.
 
+With `restore_ahead` the worker restores the next instance while idle, into
+the directory the next request will use, from the shape of the request before:
+WASI is fixed at restore, so an instance is used only if the request would
+make exactly that shape, and its host functions are forwarders the runner
+points at the request's own (`wasmtime_worker_ahead`). What is not used is
+destroyed and its directory removed.
+
 
 `wasmtime_script_worker` is a gen_server holding at most one request. Each
 request runs in a runner process that owns the instance; the worker owns

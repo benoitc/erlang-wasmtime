@@ -30,6 +30,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Serving HTTP | `wasmtime_wasi_preview2:run_serve/3` (and preview3's): one request to a `wasi:http` handler, 0.2 or 0.3, with trailers and a bounded response body; full builds with this project's patches (`features/0`, `wasi_http_serve`) |
 | HTTP transport | `http_transport => Module` (`wasmtime_http_transport`) sends a component's outgoing requests after the grant check, with `http_tls` passed to it; full builds with this project's patches (`features/0`, `wasi_http_transport`) |
 | HTTP listener | `wasmtime_http_listener`: an HTTP/1.1 server answering each request with a handler component, 0.3 responses streamed, request size, time and connection limits; full builds with this project's patches |
+| Snapshot adapters | `wasmtime_javascript`, `wasmtime_lua`, `wasmtime_python`: the interpreter started once, restored per request; images shared between workers; a result channel; heap floors |
 | Component limits | `resource_limit` (host and WASI resource handles), `transfer_limit` (bytes copied to the host per call), `http_max_body_bytes` (8 MiB by default), `http_max_field_bytes` |
 | Host functions in a dedicated process | `host => Pid` at instantiate, `handle_host_call/2` in that process |
 | Non-blocking calls | `call_async/3` and `await/2,3` |
@@ -219,19 +220,14 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
   cannot represent them. erlang_wasm passes streams and futures.
 - **`preinit/3` for components.** Core modules only; componentize-py
   pre-initializes what it builds.
-- **Snapshot adapters for script workers.** erlang_wasm's `wasm_javascript`,
-  `wasm_python` and `wasm_lua` start the interpreter once and restore a
-  snapshot per request. Here the command adapters start it for every
-  request: a snapshot does not carry what WASI holds for an instance, and
-  the reactor builds and their protocol are not ported.
 - **The reaper.** erlang_wasm journals every request so a restarted node
   removes what a crashed one left, and bounds cleanup work. Here a
   request's directory is removed by its worker when the request ends; a
   node crash leaves it. `cleanup_stats/0` and `cleanup_requests/0` do not
   exist.
-- **Other script worker options.** `restore_ahead`, `compiled`, the heap
-  floors, a result channel apart from stdout, and the conformance kit
-  module are erlang_wasm's and have no counterpart yet.
+- **Other script worker options.** `restore_ahead` and the conformance kit
+  module are erlang_wasm's and have no counterpart yet. `compiled => true` is
+  refused: Wasmtime compiles every module.
 - **`transport => h2` and TLS in the listener.** `wasmtime_http_listener`
   speaks cleartext HTTP/1.1 only; erlang_wasm's also speaks cleartext
   HTTP/2.

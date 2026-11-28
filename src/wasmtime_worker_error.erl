@@ -31,7 +31,8 @@ closed: an adapter with more to say puts a binary code in `ctx`.
     | worker_died
     | exit
     | adapter_failure
-    | runtime_failure.
+    | runtime_failure
+    | result_limit.
 
 -type worker_error() :: #{class := class(), kind := kind(), msg := binary(), ctx := map()}.
 
@@ -76,7 +77,8 @@ kinds() ->
         worker_died,
         exit,
         adapter_failure,
-        runtime_failure
+        runtime_failure,
+        result_limit
     ].
 
 -doc "Whether a term is a well-formed worker error.".

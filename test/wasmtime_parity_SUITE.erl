@@ -246,7 +246,8 @@ manifest() ->
                 {submit, 3}
             ],
             {here, wasmtime_script_worker}},
-        {wasm_script_worker, [{channel_write, 2}, {cleanup_requests, 0}, {cleanup_stats, 0}],
+        {wasm_script_worker, [{channel_write, 2}], {here, wasmtime_script_worker}},
+        {wasm_script_worker, [{cleanup_requests, 0}, {cleanup_stats, 0}],
             {phase, 5, wasmtime_script_worker}},
         {wasm_worker_error,
             [
@@ -263,11 +264,11 @@ manifest() ->
         {wasm_javascript_command, adapter(), {here, wasmtime_javascript_command}},
         {wasm_python_command, adapter(), {here, wasmtime_python_command}},
         {wasm_javascript, [{defaults, 1}, {snapshot_capability, 1} | adapter()],
-            {phase, 5, wasmtime_javascript}},
+            {here, wasmtime_javascript}},
         {wasm_python, [{defaults, 1}, {limits, 0}, {snapshot_capability, 1} | adapter()],
-            {phase, 5, wasmtime_python}},
+            {here, wasmtime_python}},
         {wasm_lua, [{defaults, 1}, {limits, 0}, {snapshot_capability, 1} | adapter()],
-            {phase, 5, wasmtime_lua}}
+            {here, wasmtime_lua}}
     ].
 
 adapter() ->

@@ -32,7 +32,11 @@ itself, so there are no channels in the environment. See
     execution_result/0,
     requirements/0,
     capabilities/0,
-    fixtures/0
+    fixtures/0,
+    channel/0,
+    snapshot_cap/0,
+    restore_ctx/0,
+    defaults/0
 ]).
 
 -doc "Whatever the adapter loaded once, when the worker started. Opaque to the worker.".
@@ -49,7 +53,8 @@ itself, so there are no channels in the environment. See
 
 -doc """
 What `prepare/3` is handed. `mounts` exist already. `limits` are the
-effective ones. `stage` writes a file under a mount, within
+effective ones. A host function writes a result to `channels.result` with
+`wasmtime_script_worker:channel_write/2`. `stage` writes a file under a mount, within
 `max_staged_bytes` and `max_staged_files`; a path that leaves the mount is
 `kind => bad_stage_path`. `deadline` is in monotonic milliseconds.
 """.
@@ -57,6 +62,7 @@ effective ones. `stage` writes a file under a mount, within
     mounts := #{atom() => mount()},
     deadline := integer() | infinity,
     limits := map(),
+    channels := #{result := channel()},
     stage := fun((atom(), binary(), iodata()) -> ok | {error, wasmtime_worker_error:worker_error()})
 }.
 
@@ -78,7 +84,7 @@ captures), and the calls to make in order.
     outcome := returned | trapped | exited,
     values := [term()],
     exit := undefined | integer(),
-    channels := #{stdout := binary(), stderr := binary()},
+    channels := #{stdout := binary(), stderr := binary(), result := binary()},
     error := undefined | map()
 }.
 
@@ -90,6 +96,39 @@ captures), and the calls to make in order.
     staged_bytes := non_neg_integer(),
     staged_files := non_neg_integer(),
     mounts := #{atom() => #{guest_path := binary(), mode := read | write}}
+}.
+
+-doc "A request's result channel, for `wasmtime_script_worker:channel_write/2`.".
+-opaque channel() :: {atom(), non_neg_integer() | infinity}.
+
+-doc """
+What the worker captures at start for an adapter that runs from an image.
+
+`module`, from `wasmtime:load/1,2`, is instantiated with `imports` and
+`options`, trusted ones that exist before any request; `init` is called in
+order, `validate` says whether the runtime came up, and the snapshot is taken
+under `version`, which restores have to match. A request whose execution spec
+is a `reactor` over the same module is then restored from the image, with the
+spec's imports and options, instead of instantiated, and `post_restore` runs
+in it.
+""".
+-type snapshot_cap() :: #{
+    version := binary(),
+    module := wasmtime:module_ref(),
+    imports := #{bindings := wasmtime:imports()},
+    options => wasmtime:options(),
+    init := [{call, binary(), [term()]}],
+    validate := fun((wasmtime:instance()) -> ok | {error, wasmtime_worker_error:worker_error()}),
+    post_restore := fun(
+        (wasmtime:instance(), restore_ctx()) -> ok | {error, wasmtime_worker_error:worker_error()}
+    )
+}.
+
+-type restore_ctx() :: #{module := wasmtime:module_ref(), version := binary()}.
+
+-doc "Heap floors in words an adapter's guest wants, when the caller sets none.".
+-type defaults() :: #{
+    runner_min_heap_words => non_neg_integer(), capture_min_heap_words => non_neg_integer()
 }.
 
 -doc "What the adapter can do, for a conformance test to know what to ask.".
@@ -141,3 +180,15 @@ only the adapter knows whether that ends the request.
 """.
 -callback classify({ok, [term()] | term()} | {error, map()}, adapter_state()) ->
     continue | {stop, returned | trapped | {exited, integer()}}.
+
+-doc """
+How to capture this adapter's runtime once, when a worker starts. Absent, or
+`unsupported`, every request instantiates. A capture that fails stops the
+start.
+""".
+-callback snapshot_capability(artifact()) -> unsupported | snapshot_cap().
+
+-doc "Heap floors for this adapter's guest, given the worker's limits.".
+-callback defaults(Limits :: map()) -> defaults().
+
+-optional_callbacks([snapshot_capability/1, defaults/1]).

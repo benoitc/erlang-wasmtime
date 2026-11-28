@@ -12,3 +12,5 @@ c_src/*.o
 priv/*.dSYM/
 priv/*.wasm
 priv/wasmtime_platform
+test/fixtures/lang/*.wasm
+test/fixtures/lang/py_reactor_lib/

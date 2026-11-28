@@ -454,6 +454,16 @@ process and gives them back when that process dies. Rules:
 
 ## Script workers
 
+An adapter with `snapshot_capability/1` is captured at the worker's start, in a
+process of its own under `capture_timeout` (`wasmtime_worker_capture`), and
+`wasmtime_worker_images` keeps one image per adapter and options while any
+worker holds it. The capture's imports and directories are trusted and exist
+before any request: its empty directories are in the user's cache, never in a
+shared temporary one, since what is in them is read before the snapshot.
+A request restores the image with its own imports and directories, in the
+capture's order.
+
+
 `wasmtime_script_worker` is a gen_server holding at most one request. Each
 request runs in a runner process that owns the instance; the worker owns
 the deadline, the request's directory and the adapter's state. Rules:
@@ -623,6 +633,7 @@ Decisions and their reasons:
 | 100,000 pooled core instances and tables | `POOL_MAX_SLOTS` in `nif_engine.c`, the same in `wasmtime_options.erl` | a component takes several core instances and tables per instance; a slot costs about 3 MB (with its call stack) and 160 KB of address space | aborts in `Engine::new` if the C and Erlang checks drift |
 | 16 MB always-dense span | `?ALWAYS_DENSE` in `wasmtime_preinit.erl` | Wasmtime's `memory_guaranteed_dense_image_size` default | whether a snapshot is mapped or copied at each instantiation |
 | 256 cached modules | `?DEFAULT_MAX_RESIDENT` in `wasmtime_module_cache.erl`, `max_resident_modules` in the application environment | compiled code stays mapped while the cache holds it; a bound turns a loader that never unloads into an error | `cache_full` sooner or later |
+| 60 s capture, 1 MiB result | `?CAPTURE_TIMEOUT`, `?WORKER_LIMITS` in `wasmtime_script_worker.erl` | erlang_wasm's defaults | which runtimes can start, and how large a result may be |
 | Script worker limits: 5 s, 1 MiB output and request, 8 MiB and 64 staged files; 500 ms kill grace | `?WORKER_LIMITS`, `?KILL_GRACE` in `wasmtime_script_worker.erl` | erlang_wasm's defaults, so a request sized for one runtime fits the other; the grace is how long the worker waits past the deadline for the runner, which interrupts the guest itself, before killing it | what a tenant's request may cost |
 | 5 s worker timeout, 1 s kill grace | `?DEFAULT_TIMEOUT`, `?KILL_GRACE` in `wasmtime_instance_worker.erl` | erlang_wasm's default; the grace is how long a caller waits past the deadline for a worker stuck in its own host function before killing it | when a request without a deadline of its own is interrupted |
 | 32 engines | `MAX_ENGINES` | engines are never freed; a bound turns a leak into an error | `too_many_configurations` sooner or later |

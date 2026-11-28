@@ -30,7 +30,7 @@ See [scripting](scripting.md) for the options and what is not here.
 
 -export([start_link/2, start_link/3, stop/1]).
 -export([submit/2, submit/3, await/3, cancel/2, run/2, run/3]).
--export([default_limits/0, roots/0]).
+-export([default_limits/0, roots/0, channel_write/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 %% The ceilings a worker starts with, over wasmtime_limits:untrusted/0.
@@ -40,8 +40,11 @@ See [scripting](scripting.md) for the options and what is not here.
     max_output_bytes => 1_048_576,
     max_request_bytes => 1_048_576,
     max_staged_bytes => 8_388_608,
-    max_staged_files => 64
+    max_staged_files => 64,
+    max_result_bytes => 1_048_576
 }).
+%% one snapshot capture, at start; CPython needs more and its caller says so
+-define(CAPTURE_TIMEOUT, 60_000).
 %% How long past the deadline the worker waits for the runner, which
 %% interrupts the guest at the deadline itself, before killing it.
 -define(KILL_GRACE, 500).
@@ -52,6 +55,10 @@ See [scripting](scripting.md) for the options and what is not here.
     limits :: map(),
     trusted :: boolean(),
     root :: binary(),
+    %% what every request restores, for an adapter that captures one
+    snapshot = none :: none | map(),
+    %% the heap floor of a request's runner, 0 for none
+    floor = 0 :: non_neg_integer(),
     %% in flight, at most one
     ref :: undefined | reference(),
     runner :: undefined | pid(),
@@ -83,10 +90,20 @@ Start a worker for one adapter.
 `limits` map merged over `default_limits/0`. All of it is also handed to
 `Adapter:artifact/1`, which is where an adapter finds its `path`.
 
+An adapter with a snapshot capability starts its runtime here, once, and each
+request restores that image; workers with the same adapter and options share
+it. `capture_timeout` (60 s) bounds the capture. `runner_min_heap_words` and
+`capture_min_heap_words` set a heap floor for a request's runner and for the
+capture, the adapter's own when left out; a floor over half of
+`max_heap_words` is not applied. `compiled => true` is refused: Wasmtime
+always compiles.
+
 Refused with `{error, {unknown_root, Root, Known}}` for a root the node
 does not have, `{error, {invalid_limits, Keys}}` for limits that cannot
-apply, and `{error, {artifact_failed, Error}}` when the adapter cannot load
-what it runs.
+apply, `{error, {bad_option, Option, Value}}` for an option it cannot take,
+`{error, {artifact_failed, Error}}` when the adapter cannot load what it
+runs, and `{error, {capture_failed, Error}}` when its snapshot cannot be
+taken.
 """.
 -spec start_link(module(), map()) -> {ok, pid()} | {error, term()}.
 start_link(Adapter, Opts) when is_atom(Adapter), is_map(Opts) ->
@@ -168,6 +185,14 @@ run(W, Source, Context) -> run(W, #{source => Source, context => Context}).
 default_limits() -> maps:merge(wasmtime_limits:untrusted(), ?WORKER_LIMITS).
 
 -doc """
+Append to a request's result channel, from a host function the adapter binds:
+`channels.result` of its environment. A result past `max_result_bytes` fails
+the request with `kind => result_limit`.
+""".
+-spec channel_write(wasmtime_worker_adapter:channel(), iodata()) -> ok.
+channel_write(Channel, Data) -> wasmtime_worker_run:channel_write(Channel, Data).
+
+-doc """
 The directories request files go under, by name: `scratch_roots` from the
 application environment, or one directory in the user cache that only this
 node uses.
@@ -205,23 +230,118 @@ init({Adapter, Opts}) ->
     Limits = maps:merge(default_limits(), maps:get(limits, Opts, #{})),
     Root = maps:get(root, Opts, scratch),
     maybe
+        ok ?= options(Opts),
         ok ?= wasmtime_limits:validate(Limits),
         #{Root := Dir} ?= roots(),
         ok ?= filelib:ensure_path(Dir),
         {ok, Artifact} ?= Adapter:artifact(Opts),
+        Floors = floors(Adapter, Opts, Limits),
+        {ok, Snapshot} ?= snapshot(Adapter, Artifact, Opts, Limits, Floors),
         {ok, #state{
             adapter = Adapter,
             artifact = Artifact,
             limits = Limits,
             trusted = trusted(Opts),
-            root = Dir
+            root = Dir,
+            snapshot = Snapshot,
+            floor = maps:get(runner_min_heap_words, Floors)
         }}
     else
         {error, {invalid_limits, _} = Bad} -> {stop, Bad};
+        {error, {bad_option, _, _} = Bad} -> {stop, Bad};
+        {error, {capture_failed, _} = Bad} -> {stop, Bad};
         {error, #{} = Error} -> {stop, {artifact_failed, Error}};
         {error, Posix} -> {stop, {scratch_root, Posix}};
         Roots when is_map(Roots) -> {stop, {unknown_root, Root, maps:keys(Roots)}}
     end.
+
+options(Opts) ->
+    Words = fun(N) -> is_integer(N) andalso N >= 0 end,
+    Checks = [
+        {compiled, fun
+            (false) -> true;
+            (_) -> false
+        end},
+        {capture_timeout, fun(T) -> T =:= infinity orelse (is_integer(T) andalso T > 0) end},
+        {runner_min_heap_words, Words},
+        {capture_min_heap_words, Words}
+    ],
+    Bad = [
+        {Key, Value}
+     || {Key, Valid} <- Checks, #{Key := Value} <- [Opts], not Valid(Value)
+    ],
+    case Bad of
+        [] -> ok;
+        [{Key, Value} | _] -> {error, {bad_option, Key, Value}}
+    end.
+
+%% The caller's heap floors, over the adapter's. One that leaves no room to
+%% grow under max_heap_words is not applied.
+floors(Adapter, Opts, Limits) ->
+    Defaults =
+        case exports(Adapter, defaults, 1) of
+            true -> Adapter:defaults(Limits);
+            false -> #{}
+        end,
+    Wanted = maps:merge(
+        maps:merge(#{runner_min_heap_words => 0, capture_min_heap_words => 0}, Defaults),
+        maps:with([runner_min_heap_words, capture_min_heap_words], Opts)
+    ),
+    Max = maps:get(max_heap_words, Limits, infinity),
+    maps:map(
+        fun
+            (_, Floor) when Max =:= infinity; Floor * 2 =< Max ->
+                Floor;
+            (Key, Floor) ->
+                logger:warning("~p: ~p of ~b words does not fit under max_heap_words", [
+                    Adapter, Key, Floor
+                ]),
+                0
+        end,
+        maps:with([runner_min_heap_words, capture_min_heap_words], Wanted)
+    ).
+
+exports(Module, Function, Arity) ->
+    _ = code:ensure_loaded(Module),
+    erlang:function_exported(Module, Function, Arity).
+
+%% What requests restore: none for an adapter without a snapshot capability.
+snapshot(Adapter, Artifact, Opts, Limits, #{capture_min_heap_words := Floor}) ->
+    Cap =
+        case exports(Adapter, snapshot_capability, 1) of
+            true -> Adapter:snapshot_capability(Artifact);
+            false -> unsupported
+        end,
+    case Cap of
+        unsupported ->
+            {ok, none};
+        #{module := Module, version := Version, post_restore := Restored} ->
+            Timeout = maps:get(capture_timeout, Opts, ?CAPTURE_TIMEOUT),
+            Spawn = heap(Floor, Limits),
+            Build = fun() ->
+                wasmtime_worker_capture:capture(Cap, Limits, #{timeout => Timeout, spawn => Spawn})
+            end,
+            case wasmtime_worker_images:share({Adapter, Opts, Version}, Timeout, Build) of
+                {ok, Image} ->
+                    {ok, #{
+                        image => Image,
+                        module => Module,
+                        version => Version,
+                        post_restore => Restored
+                    }};
+                {error, Error} ->
+                    {error, {capture_failed, Error}}
+            end
+    end.
+
+%% `max_heap_words` bounds the Erlang heap of the process, a floor starts it
+%% large enough not to be collected over and over.
+heap(Floor, Limits) ->
+    [{min_heap_size, Floor} || Floor > 0] ++
+        [
+            {max_heap_size, #{size => Words, kill => true, error_logger => true}}
+         || #{max_heap_words := Words} <- [Limits]
+        ].
 
 trusted(#{trusted := true}) -> true;
 trusted(_Opts) -> false.
@@ -292,10 +412,7 @@ terminate(_Reason, W) ->
 
 unknown_ref() -> wasmtime_worker_error:worker(unknown_ref, ~"no such request", #{}).
 
-timed_out(Limits) ->
-    wasmtime_worker_error:worker(timeout, ~"the request ran past its deadline", #{
-        timeout => maps:get(timeout, Limits)
-    }).
+timed_out(Limits) -> wasmtime_worker_run:timed_out(Limits).
 
 %% An outcome nobody awaited is dropped when the next request comes.
 start_request(Request, Pid, W0) ->
@@ -312,9 +429,13 @@ start_request(Request, Pid, W0) ->
         limits => Limits,
         trusted => W#state.trusted,
         dir => Dir,
-        deadline => Deadline
+        deadline => Deadline,
+        snapshot => W#state.snapshot
     },
-    {Runner, RMon} = spawn_opt(fun() -> runner(Worker, Ref, Job) end, runner_options(Limits)),
+    {Runner, RMon} = spawn_opt(
+        fun() -> wasmtime_worker_run:run(Worker, Ref, Job) end,
+        [monitor | heap(W#state.floor, Limits)]
+    ),
     {reply, {ok, Ref}, W#state{
         ref = Ref,
         runner = Runner,
@@ -381,223 +502,3 @@ clean(#state{adapter = Adapter, astate = AState, dir = Dir, timer = Timer, smon 
     end,
     _ = Dir =:= undefined orelse file:del_dir_r(Dir),
     W#state{timer = undefined, smon = undefined, dir = undefined, astate = none}.
-
-%% `max_heap_words` bounds the Erlang heap of the process running a request.
-runner_options(#{max_heap_words := Words}) ->
-    [monitor, {max_heap_size, #{size => Words, kill => true, error_logger => true}}];
-runner_options(_) ->
-    [monitor].
-
-%% ------------------------------------------------------------------ runner
-
-%% One request, start to finish, in its own process. It only ever sends
-%% `prepared` and `outcome`; cleaning is the worker's, which outlives it.
-runner(Worker, Ref, Job) ->
-    Mon = monitor(process, Worker),
-    Outcome =
-        try
-            execute(Worker, Ref, Job)
-        catch
-            throw:{outcome, Thrown} -> Thrown
-        end,
-    receive
-        {'DOWN', Mon, process, Worker, _} -> ok
-    after 0 -> Worker ! {outcome, Ref, Outcome}
-    end.
-
-execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Request} = Job) ->
-    Needs = ok_or_stop(Adapter:requirements(Request, Artifact)),
-    ok = admit(Needs, Job),
-    Env = environment(Needs, Job),
-    {Spec, AState} =
-        case Adapter:prepare(Request, Artifact, Env) of
-            {ok, S, A} ->
-                Worker ! {prepared, Ref, A},
-                {S, A};
-            {error, Error, A} ->
-                Worker ! {prepared, Ref, A},
-                refuse(Error)
-        end,
-    Inst = instantiate(Spec, Job),
-    try
-        Result = invoke(maps:get(invoke, Spec), Inst, Adapter, AState, Job, []),
-        Adapter:decode(Result#{channels => channels(Inst, Spec, Job)}, AState)
-    after
-        wasmtime:destroy(Inst)
-    end.
-
--spec refuse(term()) -> no_return().
-refuse(Error) -> throw({outcome, {error, Error}}).
-
-ok_or_stop({ok, Value}) -> Value;
-ok_or_stop({error, Error}) -> refuse(Error).
-
-%% What the request needs against what the worker allows.
-admit(Needs, #{limits := Limits, trusted := Trusted}) ->
-    Checks = [
-        {timeout, maps:get(min_timeout, Needs, 0), min},
-        {max_memory_pages, maps:get(min_memory_pages, Needs, 0), min},
-        {max_request_bytes, maps:get(request_bytes, Needs, 0), min},
-        {max_staged_bytes, maps:get(staged_bytes, Needs, 0), min},
-        {max_staged_files, maps:get(staged_files, Needs, 0), min}
-    ],
-    [
-        insufficient(Key, Need, Limit)
-     || {Key, Need, min} <- Checks,
-        Limit <- [maps:get(Key, Limits, infinity)],
-        Limit =/= infinity,
-        Need > Limit
-    ],
-    Writable = [N || N := #{mode := write} <- maps:get(mounts, Needs, #{})],
-    _ = Writable =:= [] orelse Trusted orelse insufficient(trusted, Writable, false),
-    ok.
-
--spec insufficient(atom(), term(), term()) -> no_return().
-insufficient(Key, Need, Limit) ->
-    refuse(
-        wasmtime_worker_error:worker(
-            insufficient_limit, ~"the request needs more than the worker allows", #{
-                limit => Key, needed => Need, allowed => Limit
-            }
-        )
-    ).
-
-%% The mounts, made, and the function that stages a file under one.
-environment(Needs, #{dir := Dir, limits := Limits, deadline := Deadline}) ->
-    Mounts =
-        #{
-            Name => M#{host_dir => filename:join(Dir, atom_to_binary(Name))}
-         || Name := M <- maps:get(mounts, Needs, #{})
-        },
-    [ok = filelib:ensure_path(Host) || _ := #{host_dir := Host} <- Mounts],
-    put(staged, {0, 0}),
-    #{
-        mounts => Mounts,
-        deadline => Deadline,
-        limits => Limits,
-        stage => fun(Mount, Path, Bytes) -> stage(Mounts, Limits, Mount, Path, Bytes) end
-    }.
-
-stage(Mounts, Limits, Mount, Path, Bytes) ->
-    Data = iolist_to_binary(Bytes),
-    {Count, Total} = get(staged),
-    MaxBytes = maps:get(max_staged_bytes, Limits, infinity),
-    MaxFiles = maps:get(max_staged_files, Limits, infinity),
-    case {Mounts, safe_path(Path)} of
-        {#{Mount := #{host_dir := Host}}, true} when
-            Count + 1 =< MaxFiles, Total + byte_size(Data) =< MaxBytes
-        ->
-            File = filename:join(Host, Path),
-            ok = filelib:ensure_dir(File),
-            ok = file:write_file(File, Data),
-            put(staged, {Count + 1, Total + byte_size(Data)}),
-            ok;
-        {#{Mount := _}, true} ->
-            {error,
-                wasmtime_worker_error:worker(
-                    insufficient_limit, ~"staging past the worker's bound", #{
-                        limit => staged, files => Count + 1, bytes => Total + byte_size(Data)
-                    }
-                )};
-        _ ->
-            {error,
-                wasmtime_worker_error:worker(
-                    bad_stage_path, ~"not a path under a declared mount", #{
-                        mount => Mount, path => Path
-                    }
-                )}
-    end.
-
-%% Relative, and every component a plain name: nothing leaves the mount.
-safe_path(Path) when is_binary(Path), Path =/= <<>> ->
-    filename:pathtype(Path) =:= relative andalso
-        lists:all(
-            fun(Part) -> Part =/= ~".." andalso Part =/= ~"." andalso Part =/= <<>> end,
-            binary:split(Path, ~"/", [global])
-        );
-safe_path(_) ->
-    false.
-
-%% stdout and stderr are the worker's: captured, and bounded.
-instantiate(#{module := Module, imports := #{bindings := Bindings}} = Spec, #{limits := Limits}) ->
-    Options0 = maps:get(options, Spec, #{}),
-    Options1 =
-        case Options0 of
-            #{wasi := Wasi} ->
-                Options0#{
-                    wasi := Wasi#{
-                        stdout => capture,
-                        stderr => capture,
-                        output_limit => output_limit(Limits)
-                    }
-                };
-            _ ->
-                Options0
-        end,
-    Options = maps:merge(Options1, maps:with([max_memory_pages, fuel], Limits)),
-    %% the request's host calls, its start section's included
-    {Counted, _} = wasmtime_host_budget:wrap(
-        Bindings, maps:get(max_host_calls, Limits, undefined)
-    ),
-    case wasmtime:instantiate(Module, Counted, Options) of
-        {ok, Inst} -> Inst;
-        {error, Error} -> refuse(wasmtime_worker_error:runtime(Error))
-    end.
-
-output_limit(#{max_output_bytes := #{stdout := Out, stderr := Err}}) -> max(Out, Err);
-output_limit(#{max_output_bytes := N}) -> N.
-
-%% Each call on the time the request has left. The adapter says what a
-%% result means; a timeout is the worker's to name.
-invoke([], _Inst, _Adapter, _AState, _Job, Values) ->
-    result(returned, Values, undefined, undefined);
-invoke([{call, Name, Args} | Rest], Inst, Adapter, AState, #{deadline := Deadline} = Job, _Values) ->
-    Result = wasmtime:call(Inst, Name, Args, call_options(Deadline, Job)),
-    case {Result, Adapter:classify(Result, AState)} of
-        {{error, #{kind := timeout}}, _} ->
-            refuse(timed_out(maps:get(limits, Job)));
-        {{ok, Values}, continue} ->
-            invoke(Rest, Inst, Adapter, AState, Job, Values);
-        {{error, _}, continue} ->
-            invoke(Rest, Inst, Adapter, AState, Job, []);
-        {{ok, Values}, {stop, returned}} ->
-            result(returned, Values, undefined, undefined);
-        {{error, Error}, {stop, {exited, Code}}} ->
-            result(exited, [], Code, Error);
-        {{error, Error}, {stop, _}} ->
-            result(trapped, [], undefined, Error);
-        {{ok, _}, {stop, {exited, Code}}} ->
-            result(exited, [], Code, undefined);
-        {{ok, _}, {stop, trapped}} ->
-            result(trapped, [], undefined, undefined)
-    end.
-
-result(Outcome, Values, Exit, Error) ->
-    #{outcome => Outcome, values => Values, exit => Exit, error => Error}.
-
-call_options(infinity, _Job) ->
-    #{};
-call_options(Deadline, #{limits := Limits}) ->
-    case Deadline - erlang:monotonic_time(millisecond) of
-        Left when Left > 0 -> #{timeout => Left};
-        _ -> refuse(timed_out(Limits))
-    end.
-
-%% What the guest wrote. Output past the bound was dropped by the capture,
-%% and a request that lost output does not get a partial answer.
-channels(Inst, #{options := #{wasi := _}}, #{limits := Limits}) ->
-    case wasmtime:read_output(Inst) of
-        {ok, {Out, Err, {0, 0}}} ->
-            #{stdout => Out, stderr => Err};
-        {ok, {_, _, {DroppedOut, DroppedErr}}} ->
-            refuse(
-                wasmtime_worker_error:worker(
-                    output_limit, ~"the guest wrote past the output bound", #{
-                        limit => maps:get(max_output_bytes, Limits),
-                        dropped => #{stdout => DroppedOut, stderr => DroppedErr}
-                    }
-                )
-            )
-    end;
-channels(_Inst, _Spec, _Job) ->
-    #{stdout => <<>>, stderr => <<>>}.

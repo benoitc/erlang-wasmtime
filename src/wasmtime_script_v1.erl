@@ -16,7 +16,7 @@ script's either way.
 """.
 
 -export([version/0, marker/0, encode_context/1, decode_combined/2, error/3, codes/0]).
--export([stage_all/2, combined_outcome/2, boot/1]).
+-export([stage_all/2, combined_outcome/2, channel_outcome/2, boot/1]).
 
 -doc "The profile's version.".
 -spec version() -> binary().
@@ -105,6 +105,37 @@ combined_outcome(#{outcome := trapped, error := undefined}, _Marker) ->
     {error, wasmtime_worker_error:adapter(adapter_failure, ~"trapped with no error", #{})};
 combined_outcome(#{outcome := trapped, error := Error}, _Marker) ->
     {error, wasmtime_worker_error:runtime(Error)}.
+
+-doc """
+An adapter's `decode/2` when the result leaves on the result channel
+(`wasmtime_script_worker:channel_write/2`): the channel holds the envelope.
+""".
+-spec channel_outcome(wasmtime_worker_adapter:execution_result(), binary()) ->
+    wasmtime_worker_adapter:outcome().
+channel_outcome(#{outcome := returned, channels := Channels}, _ExitMessage) ->
+    #{result := Written, stdout := Out, stderr := Err} = Channels,
+    case decode_channel(Written) of
+        {ok, Result} ->
+            {ok, #{result => Result, stdout => Out, stderr => Err}};
+        {error, Code, Message} ->
+            {error, ?MODULE:error(Code, Message, #{stdout => Out, stderr => Err})}
+    end;
+channel_outcome(#{outcome := exited, exit := Code, channels := Channels}, ExitMessage) ->
+    #{stdout := Out, stderr := Err} = Channels,
+    {error,
+        wasmtime_worker_error:adapter(exit, ExitMessage, #{
+            code => Code, stdout => Out, stderr => Err
+        })};
+channel_outcome(#{outcome := trapped} = Result, _) ->
+    combined_outcome(Result, <<>>).
+
+decode_channel(<<>>) ->
+    {error, ~"no_result", ~"the guest wrote no result"};
+decode_channel(Bytes) ->
+    case json_of(Bytes) of
+        {ok, Json} -> envelope(Json);
+        error -> {error, ~"bad_result", ~"the result is not JSON"}
+    end.
 
 envelope(#{~"ok" := Result}) ->
     {ok, Result};

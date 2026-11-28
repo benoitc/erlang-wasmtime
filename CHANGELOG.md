@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Script workers can start an interpreter once and restore it for each
+  request, with erlang_wasm's `javascript`, `lua` and `python` adapters, which
+  take a fraction of a millisecond per request for QuickJS and Lua.
 - `wasmtime_http_listener` serves HTTP/1.1 with a component, streaming WASI
   0.3 responses as the guest writes them.
 - You can send a component's outgoing HTTP requests with your own module

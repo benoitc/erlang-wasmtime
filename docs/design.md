@@ -322,6 +322,11 @@ Streams read while the guest writes them (`nif_channel.c`):
 - That timeout is seen only when the loop gets control. A guest computing, or
   inside a WASI 0.2 call that blocks, is stopped by the caller's cancel, one
   second later (`GRACE` in `wasmtime_async`), and the store is spent.
+- `pump/2` tells finished from idle by the library's table of tasks and
+  transmits, empty only when nothing is left.
+- Sinks are Erlang funs kept by the calling process (`wasmtime_async`): the
+  loop waits for an end to hold something, takes it without running the guest
+  and calls the sink, so no host code runs on the instance thread.
 - A start dropped before its export resolved leaves a task half done: no
   guest code runs in that store again.
 - Every slot of a vector is blanked before it is filled, so an error half

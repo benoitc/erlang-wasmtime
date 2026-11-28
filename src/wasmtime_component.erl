@@ -44,7 +44,7 @@ cannot forge or read it.
 -export([host_new/2, host_new/3, host_get/1, host_update/2, host_drop/1, host_live/0]).
 -export([host_limit/1]).
 -export([decode/1, prepare/1, instantiate/1, instantiate/2, instantiate/3]).
--export([call/4, call_async/4, call_async/5, start_async/4, start_async/5]).
+-export([call/4, call_async/4, call_async/5, start_async/4, start_async/5, pump/2]).
 -export([destroy/1, destroy/2, exports/1]).
 -export([drop_resource/3, import_fun/2]).
 
@@ -197,6 +197,19 @@ start_async(Inst, Export, {_Params, _Result}, Args, Opts) when is_list(Args) ->
             unsupported_options(Keys)
     end.
 
+-doc """
+erlang_wasm's `pump/2`: run what the instance's tasks have left to do, serving
+sinks (`wasmtime_async:host_sink/2`), for at most `Timeout` milliseconds.
+
+`{finished, 0}` when no task is left; `{idle, N}` when nothing more happens
+until you act, `N` being the ends of yours the guest waits on (erlang_wasm
+counts the tasks); `{timeout, N}`. A guest that traps, or is still computing
+one second past the timeout and is interrupted, answers `{error, Error}`.
+""".
+-spec pump(wasmtime:instance(), timeout()) ->
+    {finished | idle | timeout, non_neg_integer()} | wasmtime:error().
+pump(Inst, Timeout) -> wasmtime_async:pump(Inst, Timeout).
+
 -doc #{equiv => destroy(Inst, fun(_) -> ok end)}.
 -spec destroy(wasmtime:instance()) -> ok.
 destroy(Inst) -> destroy(Inst, fun(_Resource) -> ok end).
@@ -210,6 +223,7 @@ live instance per process and destroy it from there.
 -spec destroy(wasmtime:instance(), fun(({atom(), term()}) -> term())) -> ok.
 destroy(Inst, Closer) when is_function(Closer, 1) ->
     ok = wasmtime:destroy(Inst),
+    ok = wasmtime_async:destroyed(Inst),
     lists:foreach(
         fun(Handle) ->
             case host_get(Handle) of

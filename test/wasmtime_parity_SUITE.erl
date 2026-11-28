@@ -179,16 +179,21 @@ manifest() ->
                 {prepare, 1}
             ],
             {here, wasmtime_component}},
-        {wasm_component, [{start_async, 4}, {start_async, 5}], {here, wasmtime_component}},
-        {wasm_component, [{pump, 2}], {phase, 6, wasmtime_component}},
-        {wasm_async, [{host_close, 1}, {host_future_await, 2}, {host_read, 3}],
+        {wasm_component, [{pump, 2}, {start_async, 4}, {start_async, 5}],
+            {here, wasmtime_component}},
+        {wasm_async,
+            [
+                {host_close, 1},
+                {host_future_await, 2},
+                {host_read, 3},
+                {host_sink, 2},
+                {host_sink, 3}
+            ],
             {here, wasmtime_async}},
         {wasm_async,
             [
                 {host_future, 1},
                 {host_future_resolve, 2},
-                {host_sink, 2},
-                {host_sink, 3},
                 {host_stream, 1},
                 {host_write, 3}
             ],

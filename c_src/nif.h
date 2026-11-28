@@ -120,6 +120,7 @@ typedef struct wasmtime_component_channel_t wasmtime_component_channel_t;
 #define WASMTIME_CHANNELS_READY 0
 #define WASMTIME_CHANNELS_IDLE 1
 #define WASMTIME_CHANNELS_TIMEOUT 2
+#define WASMTIME_CHANNELS_FINISHED 3
 #define WASMTIME_CHANNEL_DATA 0
 #define WASMTIME_CHANNEL_END 1
 #define WASMTIME_CHANNEL_EMPTY 2
@@ -127,6 +128,8 @@ typedef struct wasmtime_component_channel_t wasmtime_component_channel_t;
 __attribute__((weak)) wasmtime_component_channels_t *wasmtime_component_channels_new(void);
 __attribute__((weak)) void
 wasmtime_component_channels_delete(wasmtime_component_channels_t *channels);
+__attribute__((weak)) size_t
+wasmtime_component_channels_parked(const wasmtime_component_channels_t *channels);
 __attribute__((weak)) void wasmtime_component_channel_delete(wasmtime_component_channel_t *channel);
 __attribute__((weak)) wasmtime_error_t *wasmtime_component_func_start_blocking(
     const wasmtime_component_func_t *func, wasmtime_context_t *context,

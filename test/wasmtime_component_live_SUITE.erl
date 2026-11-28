@@ -18,7 +18,12 @@
     trap_while_reading/1,
     start_that_cannot_resolve/1,
     refusals/1,
-    destroy_with_open_ends/1
+    destroy_with_open_ends/1,
+    pump_runs_what_is_left/1,
+    pump_that_stops/1,
+    sinks/1,
+    sink_that_closes/1,
+    sinks_served_by_a_read/1
 ]).
 
 -define(SIG, {[], none}).
@@ -37,7 +42,12 @@ all() ->
         trap_while_reading,
         start_that_cannot_resolve,
         refusals,
-        destroy_with_open_ends
+        destroy_with_open_ends,
+        pump_runs_what_is_left,
+        pump_that_stops,
+        sinks,
+        sink_that_closes,
+        sinks_served_by_a_read
     ].
 
 init_per_suite(Config0) ->
@@ -238,3 +248,100 @@ destroy_with_open_ends(Config) ->
         {'DOWN', Ref, process, Pid, Reason} -> ?assertEqual(normal, Reason)
     after 5000 -> ct:fail(timeout)
     end.
+
+pump(Inst, Timeout) -> wasmtime_component:pump(Inst, Timeout).
+
+pump_runs_what_is_left(Config) ->
+    Inst = instance(Config),
+    {finished, 0} = pump(Inst, 5000),
+    {ok, End} = start(Inst, ~"make-stream", [1, 2, 3]),
+    %% the guest waits for its stream to be read
+    {idle, 1} = pump(Inst, 5000),
+    <<1, 1, 1, 2, 2, 2>> = read_all(End, 10),
+    {finished, 0} = pump(Inst, infinity),
+    %% a task that waits for itself is left, with nothing of the host's
+    {ok, _} = start(Inst, ~"stuck-stream", []),
+    {idle, 0} = pump(Inst, 5000),
+    ok.
+
+pump_that_stops(Config) ->
+    Waiting = instance(Config),
+    {ok, Slow} = start(Waiting, ~"slow-stream", [500]),
+    {ok, <<1>>} = wasmtime_async:host_read(Slow, 10, 5000),
+    {timeout, 0} = pump(Waiting, 20),
+    %% the task is over; what it wrote last still waits to be read
+    {finished, 0} = pump(Waiting, 5000),
+    {ok, <<2, 3>>} = wasmtime_async:host_read(Slow, 10, 5000),
+    Computing = instance(Config),
+    {ok, Spin} = start(Computing, ~"spin-stream", []),
+    {ok, <<1>>} = wasmtime_async:host_read(Spin, 10, 5000),
+    {error, #{class := exhaustion, kind := timeout}} = pump(Computing, 100),
+    Trapping = instance(Config),
+    {ok, Trap} = start(Trapping, ~"trap-stream", []),
+    {ok, _} = wasmtime_async:host_read(Trap, 10, 5000),
+    {error, #{class := trap, kind := unreachable}} = pump(Trapping, 5000),
+    ok.
+
+%% A sink that sends the test what it is given.
+sink_to(Pid, Tag) ->
+    fun(Got) ->
+        Pid ! {Tag, Got},
+        ok
+    end.
+
+sunk(Tag) -> sunk(Tag, []).
+sunk(Tag, Acc) ->
+    receive
+        {Tag, eof} -> {eof, lists:reverse(Acc)};
+        {Tag, Got} -> sunk(Tag, [Got | Acc])
+    after 0 -> {open, lists:reverse(Acc)}
+    end.
+
+sinks(Config) ->
+    Inst = instance(Config),
+    {ok, Bytes} = start(Inst, ~"make-stream", [1, 3, 4]),
+    {ok, Strings} = start(Inst, ~"make-strings", [2, 0]),
+    {ok, Future} = start(Inst, ~"make-future", [1]),
+    ok = wasmtime_async:host_sink(Bytes, sink_to(self(), bytes), 3),
+    ok = wasmtime_async:host_sink(Strings, sink_to(self(), strings)),
+    ok = wasmtime_async:host_sink(Future, sink_to(self(), future)),
+    {finished, 0} = pump(Inst, 5000),
+    {eof, Chunks} = sunk(bytes),
+    true = lists:all(fun(C) -> byte_size(C) =< 3 end, Chunks),
+    <<1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3>> = iolist_to_binary(Chunks),
+    {eof, [[~"item 0"], [~"item 1"]]} = sunk(strings),
+    {eof, [[2]]} = sunk(future),
+    {error, unknown_end} = wasmtime_async:host_sink(Bytes, sink_to(self(), bytes)),
+    %% destroying the instance ends the sinks still open
+    {ok, Never} = start(Inst, ~"stuck-stream", []),
+    ok = wasmtime_async:host_sink(Never, sink_to(self(), never)),
+    {idle, 0} = pump(Inst, 5000),
+    ok = wasmtime_component:destroy(Inst),
+    {eof, []} = sunk(never),
+    ok.
+
+sink_that_closes(Config) ->
+    Inst = instance(Config),
+    {ok, End} = start(Inst, ~"make-stream", [1, 100, 10]),
+    ok = wasmtime_async:host_sink(End, fun(_) -> closed end),
+    {finished, 0} = pump(Inst, 5000),
+    {ok, Written} = call(Inst, ~"written", []),
+    true = Written < 100,
+    {error, unknown_end} = wasmtime_async:host_read(End, 1, 5000),
+    %% a guest writing without end is stopped by the pump's timeout
+    {ok, Endless} = start(Inst, ~"make-stream", [1, 100_000_000, 8]),
+    ok = wasmtime_async:host_sink(Endless, fun(_) -> ok end),
+    {timeout, _} = pump(Inst, 100),
+    ok = wasmtime_async:host_close(Endless),
+    {finished, 0} = pump(Inst, 5000),
+    ok.
+
+sinks_served_by_a_read(Config) ->
+    Inst = instance(Config),
+    {ok, Sunk} = start(Inst, ~"make-stream", [7, 3, 2]),
+    {ok, Read} = start(Inst, ~"slow-stream", [50]),
+    ok = wasmtime_async:host_sink(Sunk, sink_to(self(), sunk)),
+    <<1, 2, 3>> = read_all(Read, 10),
+    {eof, Chunks} = sunk(sunk),
+    <<7, 7, 8, 8, 9, 9>> = iolist_to_binary(Chunks),
+    ok.

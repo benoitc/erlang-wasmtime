@@ -201,7 +201,6 @@ Notes:
   task of that instance moves.
 - A task still running when its function returned its result moves only
   during a later call into the instance.
-- erlang_wasm's `pump/2` has no counterpart.
 - `timeout`, `interrupt/1` and a dead caller stop a call wherever it waits,
   in the guest, on a timer or on a socket. The instance cannot be entered
   again afterwards.
@@ -288,6 +287,31 @@ read(Body) ->
   cannot reach its result, and the instance is spent.
 - It needs a library with this project's patches (`features/0`,
   `component_live_streams`).
+
+### Run what is left, or hand it to a sink
+
+`wasmtime_component:pump/2` runs the tasks an instance still has, and a sink
+takes what the guest writes as it comes, for a destination such as a file or
+another process:
+
+```erlang
+{ok, Body} = wasmtime_component:start_async(I, ~"make-stream", Sig, [1, 100, 65536]),
+ok = wasmtime_async:host_sink(Body, fun
+    (eof) -> file:close(File);
+    (Chunk) -> file:write(File, Chunk)
+end),
+{finished, 0} = wasmtime_component:pump(I, 5000).
+```
+
+- `pump/2` answers `{finished, 0}` when no task is left (what a task wrote
+  last may still wait for you to read it), `{idle, N}` when nothing more
+  happens until you act, `N` being the ends the guest waits on you for (0
+  when its tasks wait for something nobody will give them), `{timeout, N}`, or
+  an error when the guest traps or had to be interrupted.
+- `host_sink/2,3` calls your fun with at most `Max` elements at a time, then
+  with `eof`. It answers `ok`, or `closed` to drop the end.
+- Sinks run in the process that set them, inside `pump/2` and `host_read/3` on
+  that instance, and get `eof` from `wasmtime_component:destroy/1,2`.
 
 ## Notes
 

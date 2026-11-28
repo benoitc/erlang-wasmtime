@@ -520,7 +520,24 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
   if (enif_get_tuple(env, req->name, &dar, &dt) && dar == 2 &&
       enif_is_identical(dt[0], mk_atom(env, "serve")))
     return serve_component(inst, req, dt[1], out);
-  if (!enif_inspect_iolist_as_binary(env, req->name, &name))
+  /* {start, Export}: answer once the function has its result, keeping the
+   * host's end of a stream or future it returns */
+  ERL_NIF_TERM export_name = req->name;
+  int start = 0;
+  if (enif_get_tuple(env, req->name, &dar, &dt)) {
+    if (!channels_available())
+      return mk_error_s(out, "link", "unavailable",
+                        "this library cannot keep a stream or future open");
+#if NIF_HAVE_ASYNC_API
+    ERL_NIF_TERM r = end_request(inst, req, dt, dar, out);
+    if (r) return r;
+#endif
+    if (dar == 2 && enif_is_identical(dt[0], mk_atom(env, "start"))) {
+      start = 1;
+      export_name = dt[1];
+    }
+  }
+  if (!enif_inspect_iolist_as_binary(env, export_name, &name))
     return mk_error_s(out, "link", "badarg", "export name must be a binary");
   wasmtime_component_export_index_t *idx = find_export(inst, (const char *)name.data, name.size);
   wasmtime_component_func_t func;
@@ -589,9 +606,14 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
   memset(&res, 0, sizeof res);
   res.kind = WASMTIME_COMPONENT_BOOL;
   wasmtime_error_t *e;
-  bool over_limit = false;
+  bool over_limit = false, stuck = false;
 #if NIF_HAVE_ASYNC_API
-  if (streamed)
+  wasmtime_component_channel_t *channel = NULL;
+  if (start)
+    e = wasmtime_component_func_start_blocking(&func, inst->wasm.ctx, instance_channels(inst), args,
+                                               np, &res, has_result ? 1 : 0, &channel, &stuck,
+                                               inst->wasm.cancel);
+  else if (streamed)
     e = wasmtime_component_func_call_streams_blocking(
         &func, inst->wasm.ctx, args, np, &res, has_result ? 1 : 0,
         inst->wasm.stream_limit < 0 ? SIZE_MAX : (size_t)inst->wasm.stream_limit, &over_limit,
@@ -603,6 +625,8 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
 #endif
     e = wasmtime_component_func_call(&func, inst->wasm.ctx, args, np, &res, has_result ? 1 : 0);
   note_cancel(inst, e);
+  /* a start dropped before the function had its result: no more guest code */
+  if (stuck) inst->wasm.cancelled = 1;
   if (over_limit) {
     if (e) wasmtime_error_delete(e);
     result = mk_error_s(out, "exhaustion", "stream_limit",
@@ -623,9 +647,18 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
                                                    ? NULL
                                                    : &rt)
                                 : atom_undefined;
+#if NIF_HAVE_ASYNC_API
+    if (channel) {
+      v = end_add(inst, out, channel, rt.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE);
+      channel = NULL;
+    }
+#endif
     e = wasmtime_component_func_post_return(&func, inst->wasm.ctx);
     result = e ? outcome(inst, out, e, NULL, "call_failed") : enif_make_tuple2(out, atom_ok, v);
   }
+#if NIF_HAVE_ASYNC_API
+  if (channel) wasmtime_component_channel_delete(channel);
+#endif
 answered:
   if (has_result) wasmtime_component_val_delete(&res);
 done:

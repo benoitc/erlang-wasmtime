@@ -44,7 +44,8 @@ cannot forge or read it.
 -export([host_new/2, host_new/3, host_get/1, host_update/2, host_drop/1, host_live/0]).
 -export([host_limit/1]).
 -export([decode/1, prepare/1, instantiate/1, instantiate/2, instantiate/3]).
--export([call/4, call_async/4, call_async/5, destroy/1, destroy/2, exports/1]).
+-export([call/4, call_async/4, call_async/5, start_async/4, start_async/5]).
+-export([destroy/1, destroy/2, exports/1]).
 -export([drop_resource/3, import_fun/2]).
 
 -export_type([prepared/0]).
@@ -118,11 +119,7 @@ instantiate(Component, Imports, Opts0) when is_map(Imports), is_map(Opts0) ->
                 wasmtime:instantiate(Module, Imports, Opts)
             end;
         Keys ->
-            wasmtime_error:new(
-                link, unsupported_option, ~"this runtime does not support the option", #{
-                    keys => Keys
-                }
-            )
+            unsupported_options(Keys)
     end.
 
 prepare_with(compile, Bytes) when is_binary(Bytes) ->
@@ -170,6 +167,34 @@ call_async(Inst, Export, {_Params, _Result}, Args, Opts) ->
                     keys => Keys
                 }
             )
+    end.
+
+-doc #{equiv => start_async(Inst, Export, Sig, Args, #{})}.
+-spec start_async(wasmtime:instance(), iodata(), {term(), term()}, [term()]) ->
+    {ok, term()} | wasmtime:error().
+start_async(Inst, Export, Sig, Args) -> start_async(Inst, Export, Sig, Args, #{}).
+
+-doc """
+erlang_wasm's `start_async/5`: call an export and return as soon as it has its
+result. A `stream` or `future` result is your end of it, read with
+`wasmtime_async` while the guest writes; what the guest has left to do runs
+then. Arguments are as for `call_async/5`, given whole. `Opts` take
+`timeout` and `fuel`.
+""".
+-spec start_async(wasmtime:instance(), iodata(), {term(), term()}, [term()], map()) ->
+    {ok, term()} | wasmtime:error().
+start_async(Inst, Export, {_Params, _Result}, Args, Opts) when is_list(Args) ->
+    case maps:keys(maps:without([timeout, fuel], Opts)) of
+        [] ->
+            Request = {start, iolist_to_binary(Export)},
+            case wasmtime:component_request(Inst, Request, Args, Opts) of
+                {ok, {wasmtime_end, Id, Kind}} ->
+                    {ok, wasmtime_async:new_end(Inst, Id, Kind)};
+                Other ->
+                    Other
+            end;
+        Keys ->
+            unsupported_options(Keys)
     end.
 
 -doc #{equiv => destroy(Inst, fun(_) -> ok end)}.
@@ -289,3 +314,8 @@ host_table() ->
         undefined -> #{};
         Table -> Table
     end.
+
+unsupported_options(Keys) ->
+    wasmtime_error:new(
+        link, unsupported_option, ~"this runtime does not support the option", #{keys => Keys}
+    ).

@@ -1,0 +1,852 @@
+diff --git a/crates/c-api/include/wasmtime/component/streams.h b/crates/c-api/include/wasmtime/component/streams.h
+index 57caf2d..b886434 100644
+--- a/crates/c-api/include/wasmtime/component/streams.h
++++ b/crates/c-api/include/wasmtime/component/streams.h
+@@ -1,7 +1,7 @@
+ /**
+  * \file wasmtime/component/streams.h
+  *
+- * \brief Component calls whose streams and futures cross as whole values.
++ * \brief Component calls that take and return streams and futures.
+  */
+ 
+ #ifndef WASMTIME_COMPONENT_STREAMS_H
+@@ -47,6 +47,91 @@ WASM_API_EXTERN wasmtime_error_t *wasmtime_component_func_call_streams_blocking(
+     wasmtime_component_val_t *results, size_t results_size, size_t limit,
+     bool *over_limit, const wasmtime_cancel_t *cancel);
+ 
++/**
++ * \brief The host's ends of one store's streams and futures, read while the
++ * guest writes them.
++ *
++ * Each end is a channel holding at most one chunk (64 KiB of a `stream<u8>`,
++ * 1024 other elements, or one string): the guest waits until the host has
++ * taken it. Use one of these per store. Channels may be deleted before or
++ * after it, from any thread; taking and waiting belong to the store's thread.
++ */
++typedef struct wasmtime_component_channels_t wasmtime_component_channels_t;
++/// \brief The host's end of one stream or future.
++typedef struct wasmtime_component_channel_t wasmtime_component_channel_t;
++
++/// \brief One of the waited channels has something to take.
++#define WASMTIME_CHANNELS_READY 0
++/// \brief Nothing more happens until the host acts.
++#define WASMTIME_CHANNELS_IDLE 1
++/// \brief The timeout passed.
++#define WASMTIME_CHANNELS_TIMEOUT 2
++
++/// \brief Elements were taken.
++#define WASMTIME_CHANNEL_DATA 0
++/// \brief The guest's end is gone and everything was taken.
++#define WASMTIME_CHANNEL_END 1
++/// \brief Nothing is buffered yet.
++#define WASMTIME_CHANNEL_EMPTY 2
++
++WASM_API_EXTERN wasmtime_component_channels_t *
++wasmtime_component_channels_new(void);
++
++WASM_API_EXTERN void
++wasmtime_component_channels_delete(wasmtime_component_channels_t *channels);
++
++/// \brief How many guest ends wait for the host.
++WASM_API_EXTERN size_t wasmtime_component_channels_parked(
++    const wasmtime_component_channels_t *channels);
++
++/// \brief Deletes the host's end: the guest sees it dropped.
++WASM_API_EXTERN void
++wasmtime_component_channel_delete(wasmtime_component_channel_t *channel);
++
++/**
++ * \brief Like #wasmtime_component_func_call_streams_blocking, but a result
++ * stream or future is not read: it returns once the function has its result,
++ * with the host's end in `channel_out`, which the caller deletes.
++ * `results` is left alone then. The guest's task may still be running, and
++ * moves when the store runs again.
++ *
++ * A function that cannot reach its result without the host fails with a
++ * deadlock trap and sets `stuck`: the call was dropped where it was, and the
++ * store must not run guest code again.
++ */
++WASM_API_EXTERN wasmtime_error_t *wasmtime_component_func_start_blocking(
++    const wasmtime_component_func_t *func, wasmtime_context_t *context,
++    const wasmtime_component_channels_t *channels,
++    const wasmtime_component_val_t *args, size_t args_size,
++    wasmtime_component_val_t *results, size_t results_size,
++    wasmtime_component_channel_t **channel_out, bool *stuck,
++    const wasmtime_cancel_t *cancel);
++
++/**
++ * \brief Runs the store until one of `waited` has something to take, nothing
++ * more can happen without the host, or `timeout_ms` passed (negative: no
++ * timeout).
++ *
++ * `outcome` is one of `WASMTIME_CHANNELS_*`, and `index` the ready channel's.
++ * A guest that is computing is not stopped by the timeout: cancel for that.
++ */
++WASM_API_EXTERN wasmtime_error_t *wasmtime_component_channels_wait_blocking(
++    wasmtime_context_t *context, const wasmtime_component_channels_t *channels,
++    const wasmtime_component_channel_t *const *waited, size_t waited_len,
++    int64_t timeout_ms, uint8_t *outcome, size_t *index,
++    const wasmtime_cancel_t *cancel);
++
++/**
++ * \brief Takes up to `max` buffered elements, without running the store.
++ *
++ * Returns one of `WASMTIME_CHANNEL_*`. On data, `out` holds the bytes of a
++ * `stream<u8>` as a #WASMTIME_COMPONENT_STRING, other elements as a
++ * #WASMTIME_COMPONENT_LIST, or, with `is_future`, the value itself.
++ */
++WASM_API_EXTERN uint8_t wasmtime_component_channel_take(
++    const wasmtime_component_channel_t *channel, bool is_future, size_t max,
++    wasmtime_component_val_t *out);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/crates/c-api/src/component/streams.rs b/crates/c-api/src/component/streams.rs
+index 45e070f..9533b9b 100644
+--- a/crates/c-api/src/component/streams.rs
++++ b/crates/c-api/src/component/streams.rs
+@@ -103,7 +103,7 @@ macro_rules! with_element {
+             Some(Type::Float64) => arm!(f64),
+             Some(Type::Char) => arm!(char),
+             Some(Type::String) => arm!(String),
+-            other => Err(format_err!(
++            other => Err(wasmtime::format_err!(
+                 "unsupported stream or future payload: {other:?}"
+             )),
+         }
+@@ -267,14 +267,14 @@ impl From<Outcome> for wasmtime_component_val_t {
+     }
+ }
+ 
+-async fn call(
++/// The parameter values of one call, and its result types.
++fn prepare(
+     func: &Func,
+-    mut store: StoreContextMut<'_, WasmtimeStoreData>,
++    store: &mut StoreContextMut<'_, WasmtimeStoreData>,
+     args: &[wasmtime_component_val_t],
+     results_len: usize,
+-    budget: Arc<Mutex<Budget>>,
+-) -> Result<Vec<Outcome>> {
+-    let ty = func.ty(&store);
++) -> Result<(Vec<Val>, Vec<Type>)> {
++    let ty = func.ty(store.as_context_mut());
+     if ty.params().len() != args.len() || ty.results().len() != results_len {
+         bail!("wrong number of arguments or results");
+     }
+@@ -282,9 +282,19 @@ async fn call(
+         .params()
+         .map(|(_, t)| t)
+         .zip(args)
+-        .map(|(t, v)| argument(&mut store, &t, v))
++        .map(|(t, v)| argument(store, &t, v))
+         .collect::<Result<Vec<_>>>()?;
+-    let types = ty.results().collect::<Vec<_>>();
++    Ok((params, ty.results().collect()))
++}
++
++async fn call(
++    func: &Func,
++    mut store: StoreContextMut<'_, WasmtimeStoreData>,
++    args: &[wasmtime_component_val_t],
++    results_len: usize,
++    budget: Arc<Mutex<Budget>>,
++) -> Result<Vec<Outcome>> {
++    let (params, types) = prepare(func, &mut store, args, results_len)?;
+     let func = *func;
+     store
+         .run_concurrent_trap_on_idle(async move |accessor| {
+@@ -380,3 +390,7 @@ pub unsafe extern "C" fn wasmtime_component_func_call_streams_blocking(
+         }
+     })
+ }
++
++// Declared last, so the macros above are in its scope.
++mod live;
++pub use live::*;
+diff --git a/crates/c-api/src/component/streams/live.rs b/crates/c-api/src/component/streams/live.rs
+new file mode 100644
+index 0000000..03afba2
+--- /dev/null
++++ b/crates/c-api/src/component/streams/live.rs
+@@ -0,0 +1,518 @@
++//! Result streams and futures the host reads while the guest writes them.
++//!
++//! Each end is a channel holding at most one chunk: the guest waits until the
++//! host has taken it. The channels of one store share a count of the ends
++//! waiting for the host, which tells the event loop when running it further
++//! would achieve nothing.
++
++use super::{Element, prepare};
++use crate::component::blocking::{block, wasmtime_cancel_t};
++use crate::component::wasmtime_component_val_t;
++use crate::{WasmtimeStoreContextMut, WasmtimeStoreData, wasmtime_error_t};
++use std::collections::VecDeque;
++use std::future::{Future, poll_fn};
++use std::pin::{Pin, pin};
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll, Waker};
++use std::time::Duration;
++use wasmtime::component::{Func, FutureConsumer, Source, StreamConsumer, StreamResult, Type, Val};
++use wasmtime::{AsContextMut, Result, StoreContextMut, Trap};
++
++/// The most one chunk holds, for a `stream<u8>` and for other elements.
++const CHUNK_BYTES: usize = 64 * 1024;
++const CHUNK_ITEMS: usize = 1024;
++
++enum Buffer {
++    Bytes(VecDeque<u8>),
++    Items(VecDeque<Val>),
++}
++
++impl Buffer {
++    fn is_empty(&self) -> bool {
++        match self {
++            Buffer::Bytes(b) => b.is_empty(),
++            Buffer::Items(i) => i.is_empty(),
++        }
++    }
++}
++
++struct State {
++    buffer: Buffer,
++    /// The guest's end is gone: nothing follows what is buffered.
++    ended: bool,
++    /// The host's end is gone: the guest is to be told.
++    closed: bool,
++    /// The guest's end waits for the host, and is counted as such.
++    parked: bool,
++    guest: Option<Waker>,
++    host: Option<Waker>,
++}
++
++struct Shared {
++    state: Mutex<State>,
++    parked: Arc<AtomicUsize>,
++}
++
++impl Shared {
++    fn park(&self, state: &mut State, cx: &mut Context<'_>) {
++        if !state.parked {
++            state.parked = true;
++            self.parked.fetch_add(1, Ordering::SeqCst);
++        }
++        state.guest = Some(cx.waker().clone());
++    }
++
++    fn unpark(&self, state: &mut State) {
++        if state.parked {
++            state.parked = false;
++            self.parked.fetch_sub(1, Ordering::SeqCst);
++        }
++    }
++
++    fn release_guest(&self, state: &mut State) {
++        self.unpark(state);
++        if let Some(waker) = state.guest.take() {
++            waker.wake()
++        }
++    }
++
++    fn guest_gone(&self) {
++        let mut state = self.state.lock().unwrap();
++        state.ended = true;
++        self.unpark(&mut state);
++        if let Some(waker) = state.host.take() {
++            waker.wake()
++        }
++    }
++}
++
++/// The channels of one store.
++pub struct wasmtime_component_channels_t {
++    parked: Arc<AtomicUsize>,
++}
++
++/// The host's end of a stream or future.
++pub struct wasmtime_component_channel_t {
++    shared: Arc<Shared>,
++}
++
++impl Drop for wasmtime_component_channel_t {
++    fn drop(&mut self) {
++        let mut state = self.shared.state.lock().unwrap();
++        state.closed = true;
++        match &mut state.buffer {
++            Buffer::Bytes(b) => *b = VecDeque::new(),
++            Buffer::Items(i) => *i = VecDeque::new(),
++        }
++        self.shared.release_guest(&mut state);
++    }
++}
++
++impl wasmtime_component_channels_t {
++    fn channel(&self, buffer: Buffer) -> Box<wasmtime_component_channel_t> {
++        Box::new(wasmtime_component_channel_t {
++            shared: Arc::new(Shared {
++                state: Mutex::new(State {
++                    buffer,
++                    ended: false,
++                    closed: false,
++                    parked: false,
++                    guest: None,
++                    host: None,
++                }),
++                parked: self.parked.clone(),
++            }),
++        })
++    }
++}
++
++/// What both stream consumers do before reading: `Some` when this poll is
++/// answered without taking anything.
++fn before_read(
++    shared: &Shared,
++    state: &mut State,
++    cx: &mut Context<'_>,
++    finish: bool,
++) -> Option<Poll<Result<StreamResult>>> {
++    if state.closed {
++        shared.unpark(state);
++        return Some(Poll::Ready(Ok(StreamResult::Dropped)));
++    }
++    if !state.buffer.is_empty() {
++        if finish {
++            shared.unpark(state);
++            return Some(Poll::Ready(Ok(StreamResult::Cancelled)));
++        }
++        shared.park(state, cx);
++        return Some(Poll::Pending);
++    }
++    shared.unpark(state);
++    None
++}
++
++fn after_read(state: &mut State) -> Poll<Result<StreamResult>> {
++    if let Some(waker) = state.host.take() {
++        waker.wake()
++    }
++    Poll::Ready(Ok(StreamResult::Completed))
++}
++
++/// A `stream<u8>` result.
++struct Bytes(Arc<Shared>);
++
++impl<D> StreamConsumer<D> for Bytes {
++    type Item = u8;
++
++    fn poll_consume(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        mut store: StoreContextMut<D>,
++        mut source: Source<'_, u8>,
++        finish: bool,
++    ) -> Poll<Result<StreamResult>> {
++        let mut state = self.0.state.lock().unwrap();
++        if let Some(answer) = before_read(&self.0, &mut state, cx, finish) {
++            return answer;
++        }
++        let available = source.remaining(&mut store)?;
++        if available > 0 {
++            let mut chunk = Vec::with_capacity(available.min(CHUNK_BYTES));
++            source.read(&mut store, &mut chunk)?;
++            state.buffer = Buffer::Bytes(chunk.into());
++        }
++        after_read(&mut state)
++    }
++}
++
++impl Drop for Bytes {
++    fn drop(&mut self) {
++        self.0.guest_gone()
++    }
++}
++
++/// A result stream of anything else.
++struct Items<T>(Arc<Shared>, std::marker::PhantomData<fn() -> T>);
++
++impl<T: Element, D> StreamConsumer<D> for Items<T> {
++    type Item = T;
++
++    fn poll_consume(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        mut store: StoreContextMut<D>,
++        mut source: Source<'_, T>,
++        finish: bool,
++    ) -> Poll<Result<StreamResult>> {
++        let mut state = self.0.state.lock().unwrap();
++        if let Some(answer) = before_read(&self.0, &mut state, cx, finish) {
++            return answer;
++        }
++        let available = source.remaining(&mut store)?;
++        if available > 0 {
++            let items: VecDeque<Val> = if T::FIXED {
++                let mut chunk = Vec::with_capacity(available.min(CHUNK_ITEMS));
++                source.read(&mut store, &mut chunk)?;
++                chunk.into_iter().map(Element::into_val).collect()
++            } else {
++                // one at a time: the size of the next one is the guest's choice
++                let mut one: Option<T> = None;
++                source.read(&mut store, &mut one)?;
++                one.into_iter().map(Element::into_val).collect()
++            };
++            state.buffer = Buffer::Items(items);
++        }
++        after_read(&mut state)
++    }
++}
++
++impl<T> Drop for Items<T> {
++    fn drop(&mut self) {
++        self.0.guest_gone()
++    }
++}
++
++/// A future result: one value, so it never waits.
++struct Value<T>(Arc<Shared>, std::marker::PhantomData<fn() -> T>);
++
++impl<T: Element, D> FutureConsumer<D> for Value<T> {
++    type Item = T;
++
++    fn poll_consume(
++        self: Pin<&mut Self>,
++        _: &mut Context<'_>,
++        mut store: StoreContextMut<D>,
++        mut source: Source<'_, T>,
++        _: bool,
++    ) -> Poll<Result<()>> {
++        let mut one: Option<T> = None;
++        source.read(&mut store, &mut one)?;
++        if let Some(value) = one {
++            let mut state = self.0.state.lock().unwrap();
++            if !state.closed {
++                state.buffer = Buffer::Items([value.into_val()].into());
++            }
++            if let Some(waker) = state.host.take() {
++                waker.wake()
++            }
++        }
++        Poll::Ready(Ok(()))
++    }
++}
++
++impl<T> Drop for Value<T> {
++    fn drop(&mut self) {
++        self.0.guest_gone()
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_component_channels_new() -> Box<wasmtime_component_channels_t> {
++    Box::new(wasmtime_component_channels_t {
++        parked: Arc::new(AtomicUsize::new(0)),
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_component_channels_delete(
++    _channels: Box<wasmtime_component_channels_t>,
++) {
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_component_channels_parked(
++    channels: &wasmtime_component_channels_t,
++) -> usize {
++    channels.parked.load(Ordering::SeqCst)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_component_channel_delete(_channel: Box<wasmtime_component_channel_t>) {}
++
++/// What a resolved export left: its value, or the host's end of what it
++/// returned.
++enum Started {
++    Value(Val),
++    Channel(Box<wasmtime_component_channel_t>),
++}
++
++async fn start(
++    func: &Func,
++    mut store: StoreContextMut<'_, WasmtimeStoreData>,
++    channels: &wasmtime_component_channels_t,
++    args: &[wasmtime_component_val_t],
++    results_len: usize,
++    stuck: &mut bool,
++) -> Result<Vec<Started>> {
++    let (params, types) = prepare(func, &mut store, args, results_len)?;
++    let func = *func;
++    let count = channels.parked.clone();
++    let parked = move || count.load(Ordering::SeqCst);
++    // Idle before the export resolved: it waits for something it cannot get.
++    let started = store
++        .run_concurrent_until_idle(&parked, async move |accessor| {
++            let mut results = vec![Val::Bool(false); results_len];
++            func.call_concurrent(accessor, &params, &mut results)
++                .await?;
++            results
++                .into_iter()
++                .zip(types)
++                .map(|(value, ty)| {
++                    accessor.with(|mut access| end(access.as_context_mut(), channels, value, &ty))
++                })
++                .collect::<Result<Vec<_>>>()
++        })
++        .await?;
++    started.unwrap_or_else(|| {
++        *stuck = true;
++        Err(Trap::AsyncDeadlock.into())
++    })
++}
++
++/// Takes the host's end of a result that is a stream or a future.
++fn end<D: 'static>(
++    mut store: StoreContextMut<'_, D>,
++    channels: &wasmtime_component_channels_t,
++    value: Val,
++    ty: &Type,
++) -> Result<Started> {
++    Ok(match (value, ty) {
++        (Val::Stream(any), Type::Stream(stream)) => {
++            if let Some(Type::U8) = stream.ty() {
++                let channel = channels.channel(Buffer::Bytes(VecDeque::new()));
++                any.try_into_stream_reader::<u8>()?
++                    .pipe(store.as_context_mut(), Bytes(channel.shared.clone()))?;
++                Started::Channel(channel)
++            } else {
++                let channel = channels.channel(Buffer::Items(VecDeque::new()));
++                with_element!(stream.ty(), T => {
++                    any.try_into_stream_reader::<T>()?.pipe(
++                        store.as_context_mut(),
++                        Items::<T>(channel.shared.clone(), Default::default()),
++                    )
++                })?;
++                Started::Channel(channel)
++            }
++        }
++        (Val::Future(any), Type::Future(future)) => {
++            let channel = channels.channel(Buffer::Items(VecDeque::new()));
++            with_element!(future.ty(), T => {
++                any.try_into_future_reader::<T>()?.pipe(
++                    store.as_context_mut(),
++                    Value::<T>(channel.shared.clone(), Default::default()),
++                )
++            })?;
++            Started::Channel(channel)
++        }
++        (value, _) => Started::Value(value),
++    })
++}
++
++/// Calls an export and returns once it has resolved, leaving the host's end
++/// of a stream or future it returned in `channel_out`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wasmtime_component_func_start_blocking(
++    func: &Func,
++    mut context: WasmtimeStoreContextMut<'_>,
++    channels: &wasmtime_component_channels_t,
++    args: *const wasmtime_component_val_t,
++    args_len: usize,
++    results: *mut wasmtime_component_val_t,
++    results_len: usize,
++    channel_out: &mut Option<Box<wasmtime_component_channel_t>>,
++    stuck: &mut bool,
++    cancel: &wasmtime_cancel_t,
++) -> Option<Box<wasmtime_error_t>> {
++    let c_args = unsafe { crate::slice_from_raw_parts(args, args_len) };
++    let c_results = unsafe { crate::slice_from_raw_parts_mut(results, results_len) };
++    let result = block(
++        cancel,
++        start(
++            func,
++            context.as_context_mut(),
++            channels,
++            c_args,
++            results_len,
++            stuck,
++        ),
++    );
++    crate::handle_result(result, |started| {
++        for (c_val, started) in std::iter::zip(c_results, started) {
++            match started {
++                Started::Value(value) => *c_val = wasmtime_component_val_t::from(&value),
++                Started::Channel(channel) => *channel_out = Some(channel),
++            }
++        }
++    })
++}
++
++/// One of the channels has something to take.
++const WAIT_READY: u8 = 0;
++/// Nothing more happens until the host acts.
++const WAIT_IDLE: u8 = 1;
++const WAIT_TIMEOUT: u8 = 2;
++
++async fn wait(
++    mut store: StoreContextMut<'_, WasmtimeStoreData>,
++    channels: &wasmtime_component_channels_t,
++    waited: &[&wasmtime_component_channel_t],
++    timeout: Option<Duration>,
++) -> Result<(u8, usize)> {
++    let count = channels.parked.clone();
++    let parked = move || count.load(Ordering::SeqCst);
++    let ready = store
++        .as_context_mut()
++        .run_concurrent_until_idle(&parked, async |_| {
++            let mut deadline = pin!(async {
++                match timeout {
++                    Some(t) => tokio::time::sleep(t).await,
++                    None => std::future::pending().await,
++                }
++            });
++            poll_fn(|cx| {
++                for (index, channel) in waited.iter().enumerate() {
++                    let mut state = channel.shared.state.lock().unwrap();
++                    if !state.buffer.is_empty() || state.ended {
++                        return Poll::Ready(Some(index));
++                    }
++                    state.host = Some::<Waker>(cx.waker().clone());
++                }
++                deadline.as_mut().poll(cx).map(|()| None)
++            })
++            .await
++        })
++        .await?;
++    Ok(match ready {
++        Some(Some(index)) => (WAIT_READY, index),
++        Some(None) => (WAIT_TIMEOUT, 0),
++        None => (WAIT_IDLE, 0),
++    })
++}
++
++/// Runs the store until one of `waited` has something to take, nothing can
++/// progress without the host, or `timeout_ms` passed.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wasmtime_component_channels_wait_blocking(
++    mut context: WasmtimeStoreContextMut<'_>,
++    channels: &wasmtime_component_channels_t,
++    waited: *const &wasmtime_component_channel_t,
++    waited_len: usize,
++    timeout_ms: i64,
++    outcome: &mut u8,
++    index: &mut usize,
++    cancel: &wasmtime_cancel_t,
++) -> Option<Box<wasmtime_error_t>> {
++    let waited = unsafe { crate::slice_from_raw_parts(waited, waited_len) };
++    let timeout = u64::try_from(timeout_ms).ok().map(Duration::from_millis);
++    let result = block(
++        cancel,
++        wait(context.as_context_mut(), channels, waited, timeout),
++    );
++    crate::handle_result(result, |(o, i)| {
++        *outcome = o;
++        *index = i;
++    })
++}
++
++const TAKE_DATA: u8 = 0;
++/// The guest's end is gone and everything was taken.
++const TAKE_END: u8 = 1;
++const TAKE_EMPTY: u8 = 2;
++
++/// Takes up to `max` buffered elements without running the store: bytes as
++/// the bytes of a string, other elements as a list, and a future's value as
++/// itself.
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_component_channel_take(
++    channel: &wasmtime_component_channel_t,
++    is_future: bool,
++    max: usize,
++    out: &mut wasmtime_component_val_t,
++) -> u8 {
++    let mut state = channel.shared.state.lock().unwrap();
++    if state.buffer.is_empty() {
++        return if state.ended { TAKE_END } else { TAKE_EMPTY };
++    }
++    match &mut state.buffer {
++        Buffer::Bytes(bytes) => {
++            let n = max.min(bytes.len());
++            let taken: Vec<u8> = bytes.drain(..n).collect();
++            *out = wasmtime_component_val_t::String(taken.into());
++        }
++        Buffer::Items(items) => {
++            if is_future {
++                if let Some(value) = items.pop_front() {
++                    *out = wasmtime_component_val_t::from(&value);
++                }
++            } else {
++                let n = max.min(items.len());
++                let taken: Vec<Val> = items.drain(..n).collect();
++                *out = wasmtime_component_val_t::List(taken.as_slice().into());
++            }
++        }
++    }
++    if state.buffer.is_empty() {
++        channel.shared.release_guest(&mut state);
++    }
++    TAKE_DATA
++}
+diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
+index 3d54d5f..05d3873 100644
+--- a/crates/wasmtime/src/runtime/component/concurrent.rs
++++ b/crates/wasmtime/src/runtime/component/concurrent.rs
+@@ -1299,7 +1299,7 @@ impl<T> StoreContextMut<'_, T> {
+             self.0.concurrency_support(),
+             "cannot use `run_concurrent` when Config::concurrency_support disabled",
+         );
+-        self.do_run_concurrent(fun, false).await
++        self.do_run_concurrent(fun, OnIdle::Wait).await
+     }
+ 
+     /// Like [`Self::run_concurrent`], but fails with a deadlock trap when the
+@@ -1309,13 +1309,37 @@ impl<T> StoreContextMut<'_, T> {
+         self,
+         fun: impl AsyncFnOnce(&Accessor<T>) -> R,
+     ) -> Result<R> {
+-        self.do_run_concurrent(fun, true).await
++        self.do_run_concurrent(fun, OnIdle::Trap).await
++    }
++
++    /// Like [`Self::run_concurrent`], but returns `None` when the event loop
++    /// can only progress once the host acts: nothing is left to run, and
++    /// every pending host future is one `parked` counts as waiting for the
++    /// host. The store stays usable. For the C API.
++    #[doc(hidden)]
++    pub async fn run_concurrent_until_idle<R>(
++        self,
++        parked: &(dyn Fn() -> usize + Send + Sync),
++        fun: impl AsyncFnOnce(&Accessor<T>) -> R,
++    ) -> Result<Option<R>>
++    where
++        T: Send + 'static,
++    {
++        ensure!(
++            self.0.concurrency_support(),
++            "cannot use `run_concurrent` when Config::concurrency_support disabled",
++        );
++        self.do_run_concurrent(
++            async move |accessor| Some(fun(accessor).await),
++            OnIdle::Finish(parked, || None),
++        )
++        .await
+     }
+ 
+     async fn do_run_concurrent<R>(
+         mut self,
+         fun: impl AsyncFnOnce(&Accessor<T>) -> R,
+-        trap_on_idle: bool,
++        on_idle: OnIdle<'_, R>,
+     ) -> Result<R> {
+         debug_assert!(self.0.concurrency_support());
+         self.0.check_event_loop_not_running()?;
+@@ -1357,7 +1381,7 @@ impl<T> StoreContextMut<'_, T> {
+         let result = dropper
+             .store
+             .as_context_mut()
+-            .poll_until(future, trap_on_idle)
++            .poll_until(future, on_idle)
+             .await;
+ 
+         if result.is_err() {
+@@ -1370,12 +1394,12 @@ impl<T> StoreContextMut<'_, T> {
+     /// Run this store's event loop.
+     ///
+     /// The returned future will resolve when the specified future completes or,
+-    /// if `trap_on_idle` is true, when the event loop can't make further
+-    /// progress.
++    /// unless `on_idle` is [`OnIdle::Wait`], when the event loop can't make
++    /// further progress.
+     async fn poll_until<R>(
+         mut self,
+         mut future: Pin<&mut impl Future<Output = R>>,
+-        trap_on_idle: bool,
++        on_idle: OnIdle<'_, R>,
+     ) -> Result<R> {
+         struct Reset<'a, T: 'static> {
+             store: StoreContextMut<'a, T>,
+@@ -1410,10 +1434,9 @@ impl<T> StoreContextMut<'_, T> {
+                 store: self.as_context_mut(),
+                 futures,
+             };
+-            let mut next = match reset.futures.as_mut() {
+-                Some(f) => pin!(f.next()),
+-                None => bail_bug!("concurrent state missing futures field"),
+-            };
++            if reset.futures.is_none() {
++                bail_bug!("concurrent state missing futures field");
++            }
+ 
+             enum PollResult<R> {
+                 Complete(R),
+@@ -1445,7 +1468,11 @@ impl<T> StoreContextMut<'_, T> {
+                 // Next, poll `ConcurrentState::futures` (which includes any
+                 // pending host tasks and/or background tasks), returning
+                 // immediately if one of them fails.
+-                let next = match tls::set(reset.store.0, || next.as_mut().poll(cx)) {
++                let polled = match reset.futures.as_mut() {
++                    Some(f) => tls::set(reset.store.0, || f.poll_next_unpin(cx)),
++                    None => Poll::Ready(None),
++                };
++                let next = match polled {
+                     Poll::Ready(Some(output)) => {
+                         match output {
+                             Err(e) => return Poll::Ready(Err(e)),
+@@ -1517,7 +1544,9 @@ impl<T> StoreContextMut<'_, T> {
+                             // there are no remaining work items, _and_
+                             // the future we were passed as an argument
+                             // still hasn't completed.
+-                            if trap_on_idle {
++                            if let OnIdle::Finish(_, idle) = &on_idle {
++                                Poll::Ready(Ok(PollResult::Complete(idle())))
++                            } else if let OnIdle::Trap = &on_idle {
+                                 // `trap_on_idle` is true, so we exit
+                                 // immediately.
+ 
+@@ -1542,7 +1571,24 @@ impl<T> StoreContextMut<'_, T> {
+                     // `ConcurrentState::futures` and we have nothing
+                     // else to do but wait for now, so we return
+                     // `Pending`.
+-                    Poll::Pending => Poll::Pending,
++                    Poll::Pending => {
++                        // Idle too when all that is pending waits for the
++                        // host, as the embedder counts it.
++                        if let OnIdle::Finish(parked, idle) = &on_idle {
++                            let pending = reset.futures.as_ref().map_or(0, |f| f.len());
++                            if pending == parked() {
++                                return match tls::set(reset.store.0, || future.as_mut().poll(cx)) {
++                                    Poll::Ready(value) => {
++                                        Poll::Ready(Ok(PollResult::Complete(value)))
++                                    }
++                                    Poll::Pending => {
++                                        Poll::Ready(Ok(PollResult::Complete(idle())))
++                                    }
++                                };
++                            }
++                        }
++                        Poll::Pending
++                    }
+                 };
+             })
+             .await;
+@@ -5257,6 +5303,17 @@ impl<T: 'static> VMComponentAsyncStore for StoreInner<T> {
+     }
+ }
+ 
++/// What the event loop does when it can make no further progress.
++enum OnIdle<'a, R> {
++    /// Keep waiting: the future being driven will wake it.
++    Wait,
++    /// Fail with a deadlock trap.
++    Trap,
++    /// Resolve with the given value. The function counts the pending host
++    /// futures that wait for the host itself.
++    Finish(&'a (dyn Fn() -> usize + Send + Sync), fn() -> R),
++}
++
+ type HostTaskFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+ 
+ /// Runs the given future with the current thread set to `task` each time it is

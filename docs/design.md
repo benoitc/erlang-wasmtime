@@ -309,6 +309,21 @@ Rules for `nif_cvalues.c`, which a change must keep:
   guest was cut off in the middle.
 - The call runs on the event loop that traps when nothing can progress, so a
   guest waiting for itself is a trap and not a thread that never returns.
+
+Streams read while the guest writes them (`nif_channel.c`):
+
+- An end is a channel in the library holding one chunk; the guest's next
+  write waits for the host to take it. The instance owns the table of ends,
+  touched only on its thread, and frees it before the store.
+- The guest runs only inside a request. A read runs the event loop until the
+  end holds something, until only ends waiting for the host are left
+  pending (`idle`), or until its own timeout, which returns from the loop and
+  leaves the store as it is.
+- That timeout is seen only when the loop gets control. A guest computing, or
+  inside a WASI 0.2 call that blocks, is stopped by the caller's cancel, one
+  second later (`GRACE` in `wasmtime_async`), and the store is spent.
+- A start dropped before its export resolved leaves a task half done: no
+  guest code runs in that store again.
 - Every slot of a vector is blanked before it is filled, so an error half
   way leaves a value `wasmtime_component_val_delete` can free.
 

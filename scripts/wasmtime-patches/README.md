@@ -44,6 +44,11 @@ upstream made it unnecessary.
   limit on what comes back. Makes Wasmtime's deadlock-detecting event loop
   public, so the C API can run on it.
 
+- `0009-c-api-component-channels.patch`: result streams and futures read by
+  the embedder while the guest writes them, one chunk at a time. Adds to
+  Wasmtime an event loop run that returns, leaving the store usable, when only
+  the embedder can make it progress.
+
 Wasmtime 51 continues the reset scan past a full result buffer itself, which
 a second patch did for 48.
 

@@ -1,11 +1,12 @@
 //! Exports that take and return streams and futures, for
 //! wasmtime_component_streams_SUITE.
 
-wit_bindgen::generate!({ world: "streams", async: true });
+wit_bindgen::generate!({ world: "streams", async: true, generate_all });
 
 use exports::run::Guest;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
+use wasi::clocks::monotonic_clock;
 use wit_bindgen::rt::async_support::{FutureReader, StreamReader};
 
 /// Chunks the guest has handed over to its streams' readers.
@@ -183,6 +184,28 @@ impl Guest for Component {
         wit_bindgen::spawn_local(async move {
             tx.write_all(vec![1; 4]).await;
             std::process::abort();
+        });
+        rx
+    }
+
+    async fn slow_stream(ms: u32) -> StreamReader<u8> {
+        let (mut tx, rx) = wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            tx.write_all(vec![1]).await;
+            // a wait the instance can leave and come back to
+            monotonic_clock::wait_for(u64::from(ms) * 1_000_000).await;
+            tx.write_all(vec![2, 3]).await;
+        });
+        rx
+    }
+
+    async fn spin_stream() -> StreamReader<u8> {
+        let (mut tx, rx) = wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            tx.write_all(vec![1]).await;
+            loop {
+                std::hint::black_box(&tx);
+            }
         });
         rx
     }

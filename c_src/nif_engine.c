@@ -35,6 +35,14 @@ int wasi3_available(void) {
 #endif
 }
 
+int channels_available(void) {
+#if NIF_HAVE_ASYNC_API
+  return async_available() && wasmtime_component_func_start_blocking != NULL;
+#else
+  return 0;
+#endif
+}
+
 int streams_available(void) {
 #if NIF_HAVE_ASYNC_API
   return async_available() && wasmtime_component_func_call_streams_blocking != NULL;

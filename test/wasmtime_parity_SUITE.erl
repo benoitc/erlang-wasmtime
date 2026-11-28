@@ -179,8 +179,20 @@ manifest() ->
                 {prepare, 1}
             ],
             {here, wasmtime_component}},
-        {wasm_component, [{pump, 2}, {start_async, 4}, {start_async, 5}],
-            {phase, 6, wasmtime_component}},
+        {wasm_component, [{start_async, 4}, {start_async, 5}], {here, wasmtime_component}},
+        {wasm_component, [{pump, 2}], {phase, 6, wasmtime_component}},
+        {wasm_async, [{host_close, 1}, {host_future_await, 2}, {host_read, 3}],
+            {here, wasmtime_async}},
+        {wasm_async,
+            [
+                {host_future, 1},
+                {host_future_resolve, 2},
+                {host_sink, 2},
+                {host_sink, 3},
+                {host_stream, 1},
+                {host_write, 3}
+            ],
+            {phase, 6, wasmtime_async}},
         {wasm_component, [{acquire, 1}, {release, 1}, {restore, 3}, {snapshot, 2}],
             {deferred, "`preinit/3` for components"}},
         {wasi, [{imports, 1}, {run, 1}, {run, 2}], {here, wasmtime_wasi}},
@@ -289,6 +301,18 @@ internal(wasm) ->
     [{call_func, 3}, {check_module_bytes, 1}, {extern_sibling, 2}];
 internal(wasm_engine) ->
     all_but([{page_limit, 0}, {pages_in_use, 0}, {set_page_limit, 1}, {stats, 0}]);
+internal(wasm_async) ->
+    all_but([
+        {host_close, 1},
+        {host_future, 1},
+        {host_future_await, 2},
+        {host_future_resolve, 2},
+        {host_read, 3},
+        {host_sink, 2},
+        {host_sink, 3},
+        {host_stream, 1},
+        {host_write, 3}
+    ]);
 internal(wasm_component) ->
     [{hold, 1}, {source, 1}];
 internal(wasi_preview2) ->

@@ -109,6 +109,10 @@ __attribute__((weak)) wasmtime_error_t *wasmtime_component_func_call_blocking(
     const wasmtime_component_func_t *func, wasmtime_context_t *context,
     const wasmtime_component_val_t *args, size_t args_size, wasmtime_component_val_t *results,
     size_t results_size, const wasmtime_cancel_t *cancel);
+__attribute__((weak)) wasmtime_error_t *wasmtime_component_func_call_streams_blocking(
+    const wasmtime_component_func_t *func, wasmtime_context_t *context,
+    const wasmtime_component_val_t *args, size_t args_size, wasmtime_component_val_t *results,
+    size_t results_size, size_t limit, bool *over_limit, const wasmtime_cancel_t *cancel);
 __attribute__((weak)) wasmtime_error_t *
 wasmtime_component_resource_any_drop_blocking(wasmtime_context_t *context,
                                               const wasmtime_component_resource_any_t *resource,
@@ -309,6 +313,9 @@ typedef struct instance {
     int owns_entry;        /* the module's cache was full */
     int component;         /* a component instance: cinst, not instance */
     int cancelled;         /* an async operation was dropped: no more guest code */
+    /* bytes the result streams and futures of one call may bring in, -1:
+     * unlimited (nif_component.c) */
+    ErlNifSInt64 stream_limit;
     /* Where outgoing HTTP requests go (nif_http.c), NULL without a
      * transport. Owned by the store: gone when the store is. */
     struct http_channel *transport;
@@ -460,6 +467,7 @@ int limit_http(wasmtime_context_t *ctx, const net_grant_t *g, uint64_t max_field
 int async_available(void);
 int wasi3_available(void);
 int serve_available(void);
+int streams_available(void);
 int transport_available(void);
 int set_transport(instance_t *inst, const ErlNifPid *target);
 void transport_target(instance_t *inst, const ErlNifPid *target);
@@ -469,6 +477,14 @@ void cvalues_init(ErlNifEnv *env);
 #ifdef WASMTIME_FEATURE_COMPONENT_MODEL
 #define NOT_CROSSING "this type cannot cross yet (stream, future, error-context)"
 int ctype_crosses(const wasmtime_component_valtype_t *ty);
+/* A stream or future as a parameter or result crosses as a whole value when
+ * its payload is a boolean, number, char or string: 1 and *payload (to be
+ * deleted) then, -1 for any other stream or future, 0 for any other type. */
+int cstream_type(const wasmtime_component_valtype_t *ty, wasmtime_component_valtype_t *payload);
+const char *term_to_cstream(ErlNifEnv *env, instance_t *inst, ERL_NIF_TERM t,
+                            const wasmtime_component_valtype_t *ty,
+                            const wasmtime_component_valtype_t *payload,
+                            wasmtime_component_val_t *out);
 #endif
 int private_fifo(char *path, size_t len, int *writer);
 void private_fifo_remove(char *path);

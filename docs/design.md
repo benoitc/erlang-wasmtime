@@ -296,6 +296,19 @@ Rules for `nif_cvalues.c`, which a change must keep:
   before it can: a function's result before the call, a host import's
   parameters at link time. A new path that converts guest values needs the
   same check.
+- The one exception: a function whose parameter or result is itself a
+  stream or future with a boolean, number, char or string payload
+  (`cstream_type`) goes through
+  `wasmtime_component_func_call_streams_blocking`, which reads the end in
+  Wasmtime and hands back its content. Its payload converts without a type.
+  Nested ones, and host imports, stay refused.
+- A result end is the guest's to fill. The patched call stops at
+  `stream_limit` (8 MiB by default; a byte counts 1, any other element 32,
+  what it costs as a host value), reading strings one at a time
+  since the guest picks their size, and the store is not entered again: the
+  guest was cut off in the middle.
+- The call runs on the event loop that traps when nothing can progress, so a
+  guest waiting for itself is a trap and not a thread that never returns.
 - Every slot of a vector is blanked before it is filled, so an error half
   way leaves a value `wasmtime_component_val_delete` can free.
 

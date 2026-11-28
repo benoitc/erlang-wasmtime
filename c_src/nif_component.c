@@ -542,11 +542,20 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
     result = arity_error(out, np, enif_make_copy(out, req->args));
     goto done;
   }
-  /* converting a stream, future or error-context result panics inside the C
-   * API: refuse by type, before the call */
-  if (has_result && !ctype_crosses(&rt)) {
-    result = mk_error_s(out, "link", "unsupported_type", NOT_CROSSING);
-    goto done;
+  /* A function whose parameters or result are streams or futures goes
+   * through the streams call. Converting any other stream, future or
+   * error-context result panics inside the C API: refuse by type, before the
+   * call. */
+  int streamed = 0;
+  if (has_result) {
+    wasmtime_component_valtype_t payload;
+    int s = streams_available() ? cstream_type(&rt, &payload) : 0;
+    if (s > 0) wasmtime_component_valtype_delete(&payload);
+    if (s < 0 || (s == 0 && !ctype_crosses(&rt))) {
+      result = mk_error_s(out, "link", "unsupported_type", NOT_CROSSING);
+      goto done;
+    }
+    streamed = s > 0;
   }
   args = enif_alloc((np ? np : 1) * sizeof *args);
   ERL_NIF_TERM h, l = req->args;
@@ -555,7 +564,18 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
     size_t pl;
     wasmtime_component_valtype_t pt;
     wasmtime_component_func_type_param_nth(ft, built, &pn, &pl, &pt);
-    const char *why = term_to_cval(env, inst, h, &pt, &args[built]);
+    wasmtime_component_valtype_t payload;
+    int s = streams_available() ? cstream_type(&pt, &payload) : 0;
+    const char *why = NOT_CROSSING;
+    memset(&args[built], 0, sizeof args[built]);
+    args[built].kind = WASMTIME_COMPONENT_BOOL;
+    if (s > 0) {
+      streamed = 1;
+      why = term_to_cstream(env, inst, h, &pt, &payload, &args[built]);
+      wasmtime_component_valtype_delete(&payload);
+    } else if (s == 0) {
+      why = term_to_cval(env, inst, h, &pt, &args[built]);
+    }
     wasmtime_component_valtype_delete(&pt);
     if (why) {
       built++;
@@ -569,14 +589,26 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
   memset(&res, 0, sizeof res);
   res.kind = WASMTIME_COMPONENT_BOOL;
   wasmtime_error_t *e;
+  bool over_limit = false;
 #if NIF_HAVE_ASYNC_API
-  if (async_available())
+  if (streamed)
+    e = wasmtime_component_func_call_streams_blocking(
+        &func, inst->wasm.ctx, args, np, &res, has_result ? 1 : 0,
+        inst->wasm.stream_limit < 0 ? SIZE_MAX : (size_t)inst->wasm.stream_limit, &over_limit,
+        inst->wasm.cancel);
+  else if (async_available())
     e = wasmtime_component_func_call_blocking(&func, inst->wasm.ctx, args, np, &res,
                                               has_result ? 1 : 0, inst->wasm.cancel);
   else
 #endif
     e = wasmtime_component_func_call(&func, inst->wasm.ctx, args, np, &res, has_result ? 1 : 0);
   note_cancel(inst, e);
+  if (over_limit) {
+    if (e) wasmtime_error_delete(e);
+    result = mk_error_s(out, "exhaustion", "stream_limit",
+                        "the result streams hold more than stream_limit bytes");
+    goto answered;
+  }
   result = outcome(inst, out, e, NULL, "call_failed");
   const ERL_NIF_TERM *rt2;
   int rar;
@@ -584,10 +616,17 @@ ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
     /* the guest called exit(0): the program ended normally, no result */
     result = enif_make_tuple2(out, atom_ok, atom_undefined);
   } else if (enif_is_identical(result, atom_ok)) {
-    ERL_NIF_TERM v = has_result ? cval_to_term(out, inst, &res, &rt) : atom_undefined;
+    /* a stream's or future's value converts without its type */
+    ERL_NIF_TERM v = has_result ? cval_to_term(out, inst, &res,
+                                               rt.kind == WASMTIME_COMPONENT_VALTYPE_STREAM ||
+                                                       rt.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE
+                                                   ? NULL
+                                                   : &rt)
+                                : atom_undefined;
     e = wasmtime_component_func_post_return(&func, inst->wasm.ctx);
     result = e ? outcome(inst, out, e, NULL, "call_failed") : enif_make_tuple2(out, atom_ok, v);
   }
+answered:
   if (has_result) wasmtime_component_val_delete(&res);
 done:
   for (size_t i = 0; i < built; i++) wasmtime_component_val_delete(&args[i]);

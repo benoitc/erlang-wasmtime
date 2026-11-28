@@ -55,7 +55,8 @@ component importing `wasi:http` does not link.
 - Work still running when `run` returns is not driven further.
 - `run_serve/3` gives a `wasi:http/handler` component a request; see
   [WASI](wasi.md#serve-a-request).
-- Streams and futures stay between the guest and the WASI hosts. A function
-  of yours cannot take or return one (see [components](components.md)).
+- A `stream` or `future` your own export takes or returns crosses as a whole
+  value (see [components](components.md#pass-streams-and-futures)); one a
+  host function takes or returns does not.
 - erlang_wasm's `wasi_preview3:run_command/3` is `instantiate/2`, `run/1,2`
   and `read_output/1` here.

@@ -579,7 +579,8 @@ nif_options_by_key(_) ->
         shim => undefined,
         fuel => undefined,
         resource_limit => -1,
-        transfer_limit => -1
+        transfer_limit => -1,
+        stream_limit => -1
     },
     {ok, _} = wasmtime_nif:instantiate(Mod, Good#{host_timeout => bad}, Ref, Id2),
     receive

@@ -759,7 +759,7 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
 #else
   ERL_NIF_TERM http = atom_false;
 #endif
-  ERL_NIF_TERM keys[11] = {atom_compiler,
+  ERL_NIF_TERM keys[12] = {atom_compiler,
                            atom_wat,
                            atom_wasi,
                            mk_atom(env, "components"),
@@ -769,8 +769,9 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
                            mk_atom(env, "wasi_p3"),
                            mk_atom(env, "wasi_limits"),
                            mk_atom(env, "wasi_http_serve"),
-                           mk_atom(env, "wasi_http_transport")};
-  ERL_NIF_TERM vals[11] = {NIF_HAVE_COMPILER ? atom_true : atom_false,
+                           mk_atom(env, "wasi_http_transport"),
+                           mk_atom(env, "component_streams")};
+  ERL_NIF_TERM vals[12] = {NIF_HAVE_COMPILER ? atom_true : atom_false,
                            NIF_HAVE_WAT ? atom_true : atom_false,
                            NIF_HAVE_WASI ? atom_true : atom_false,
                            components,
@@ -780,9 +781,10 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
                            wasi3_available() ? atom_true : atom_false,
                            limits_available() ? atom_true : atom_false,
                            serve_available() ? atom_true : atom_false,
-                           transport_available() ? atom_true : atom_false};
+                           transport_available() ? atom_true : atom_false,
+                           streams_available() ? atom_true : atom_false};
   ERL_NIF_TERM map;
-  enif_make_map_from_arrays(env, keys, vals, 11, &map);
+  enif_make_map_from_arrays(env, keys, vals, 12, &map);
   return map;
 }
 

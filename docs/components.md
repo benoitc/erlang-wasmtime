@@ -72,8 +72,8 @@ The signature is read from the component, so what you pass is not checked.
 A term that does not fit the type is `{error, #{kind := argument_type}}`,
 with the reason in `msg`: an invalid UTF-8 string, a surrogate `char`, an
 integer out of range, an unknown case or flag, a missing record field.
-`stream`, `future` and `error-context` cannot cross: see "Async exports and
-imports".
+A `stream` or `future` crosses when it is itself a parameter or the result:
+see "Pass streams and futures". `error-context` cannot cross.
 
 ## Provide imports
 
@@ -201,12 +201,54 @@ Notes:
   task of that instance moves.
 - A task still running when its function returned its result moves only
   during a later call into the instance.
-- A function whose result, or a host import whose argument, holds a
-  `stream`, `future` or `error-context` is refused with `kind => unsupported_type`.
-  erlang_wasm's `start_async/4` and `pump/2` have no counterpart.
+- erlang_wasm's `start_async/4` and `pump/2` have no counterpart.
 - `timeout`, `interrupt/1` and a dead caller stop a call wherever it waits,
   in the guest, on a timer or on a socket. The instance cannot be entered
   again afterwards.
+
+## Pass streams and futures
+
+An export that takes or returns a `stream<T>` or a `future<T>` is called with
+whole values. You give the argument's content up front and get the result's
+content once the guest has written all of it:
+
+```erlang
+{ok, I} = wasmtime:instantiate(Component, #{wasi => #{}}),
+%% sum-stream: async func(s: stream<u8>) -> u32
+{ok, 20} = wasmtime:call(I, ~"sum-stream", [<<1, 2, 3, 4, 10>>]),
+%% make-strings: async func(n: u32) -> stream<string>
+{ok, [~"item 0", ~"item 1"]} = wasmtime:call(I, ~"make-strings", [2]),
+%% greet: async func(name: future<string>) -> future<string>
+{ok, ~"hello you"} = wasmtime:call(I, ~"greet", [~"you"]).
+```
+
+| WIT | Erlang |
+|---|---|
+| `stream<u8>` | binary |
+| `stream<T>` | list |
+| `future<T>` | the value of `T` |
+
+Notes:
+
+- `T` is a boolean, a number or a string (a `future` may also hold a
+  `char`). A stream or future of anything else, or nested inside another
+  type, is refused with `kind => unsupported_type`, and so is one given to or
+  returned by a host function.
+- `stream_limit`, 8 MiB by default, bounds what one call's result may hold:
+
+```erlang
+{ok, I} = wasmtime:instantiate(Component, #{wasi => #{}, stream_limit => 64 * 1024 * 1024}).
+```
+
+  A byte of a `stream<u8>` counts 1, any other element 32 and a string its
+  length besides. Past the limit the call fails with `{exhaustion,
+  stream_limit}` and the instance cannot be entered again. Your arguments are
+  not counted.
+- The call returns when the result is complete. A guest that never ends its
+  stream is stopped by `timeout`; one that can make no progress traps with
+  `async_deadlock`.
+- It needs a library with this project's patches (`features/0`,
+  `component_streams`).
 
 ## Notes
 

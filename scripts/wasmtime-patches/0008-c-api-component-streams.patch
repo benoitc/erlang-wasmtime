@@ -1,0 +1,527 @@
+diff --git a/crates/c-api/include/wasmtime/component.h b/crates/c-api/include/wasmtime/component.h
+index 572598e..893cba7 100644
+--- a/crates/c-api/include/wasmtime/component.h
++++ b/crates/c-api/include/wasmtime/component.h
+@@ -7,6 +7,7 @@
+ #include <wasmtime/component/instance.h>
+ #include <wasmtime/component/linker.h>
+ #include <wasmtime/component/serve.h>
++#include <wasmtime/component/streams.h>
+ #include <wasmtime/component/types.h>
+ #include <wasmtime/component/val.h>
+ 
+diff --git a/crates/c-api/include/wasmtime/component/streams.h b/crates/c-api/include/wasmtime/component/streams.h
+new file mode 100644
+index 0000000..57caf2d
+--- /dev/null
++++ b/crates/c-api/include/wasmtime/component/streams.h
+@@ -0,0 +1,56 @@
++/**
++ * \file wasmtime/component/streams.h
++ *
++ * \brief Component calls whose streams and futures cross as whole values.
++ */
++
++#ifndef WASMTIME_COMPONENT_STREAMS_H
++#define WASMTIME_COMPONENT_STREAMS_H
++
++#include <wasmtime/conf.h>
++
++#if defined(WASMTIME_FEATURE_COMPONENT_MODEL_ASYNC) &&                         \
++    defined(WASMTIME_FEATURE_WASI)
++
++#include <wasm.h>
++#include <wasmtime/component/blocking.h>
++#include <wasmtime/component/func.h>
++#include <wasmtime/component/val.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * \brief Like #wasmtime_component_func_call_blocking, for a function whose
++ * parameters or results are themselves streams or futures.
++ *
++ * A parameter or result of type `stream<u8>` crosses as the bytes of a
++ * #WASMTIME_COMPONENT_STRING, which need not be UTF-8. Any other `stream<T>`
++ * crosses as a #WASMTIME_COMPONENT_LIST and a `future<T>` as its value. The
++ * payload must be a boolean, a number, a char or a string; the call fails for
++ * any other. A result end is read to its end before this returns.
++ *
++ * A stream or future nested in another type is not supported and must not be
++ * passed to this function.
++ *
++ * `limit` bounds what all result ends together may bring in: a byte of a
++ * `stream<u8>` or `future<u8>` counts 1, any other element or value 32, and a
++ * string its length besides. Past it the call fails, the store must not run
++ * guest code again, and `over_limit` is set.
++ *
++ * A call that can make no further progress fails with a deadlock trap.
++ */
++WASM_API_EXTERN wasmtime_error_t *wasmtime_component_func_call_streams_blocking(
++    const wasmtime_component_func_t *func, wasmtime_context_t *context,
++    const wasmtime_component_val_t *args, size_t args_size,
++    wasmtime_component_val_t *results, size_t results_size, size_t limit,
++    bool *over_limit, const wasmtime_cancel_t *cancel);
++
++#ifdef __cplusplus
++} // extern "C"
++#endif
++
++#endif // WASMTIME_FEATURE_COMPONENT_MODEL_ASYNC && WASMTIME_FEATURE_WASI
++
++#endif // WASMTIME_COMPONENT_STREAMS_H
+diff --git a/crates/c-api/src/component/blocking.rs b/crates/c-api/src/component/blocking.rs
+index 450b6c5..a5b2871 100644
+--- a/crates/c-api/src/component/blocking.rs
++++ b/crates/c-api/src/component/blocking.rs
+@@ -128,9 +128,9 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func_concurrent_
+         return crate::bad_utf8();
+     };
+ 
+-    let result = linker_instance
+-        .linker_instance
+-        .func_new_concurrent(&name, move |accessor, ty, args, rets| {
++    let result = linker_instance.linker_instance.func_new_concurrent(
++        &name,
++        move |accessor, ty, args, rets| {
+             let _ = &foreign;
+             let result = accessor.with(|mut access| {
+                 let mut c_args = args
+@@ -155,7 +155,8 @@ pub unsafe extern "C" fn wasmtime_component_linker_instance_add_func_concurrent_
+                 Ok(())
+             });
+             Box::pin(std::future::ready(result))
+-        });
++        },
++    );
+ 
+     crate::handle_result(result, |_| ())
+ }
+diff --git a/crates/c-api/src/component/mod.rs b/crates/c-api/src/component/mod.rs
+index aa76014..2a3c0cf 100644
+--- a/crates/c-api/src/component/mod.rs
++++ b/crates/c-api/src/component/mod.rs
+@@ -6,6 +6,8 @@ mod instance;
+ mod linker;
+ #[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
+ mod serve;
++#[cfg(all(feature = "wasi", feature = "component-model-async"))]
++mod streams;
+ #[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
+ mod transport;
+ mod types;
+@@ -19,6 +21,8 @@ pub use instance::*;
+ pub use linker::*;
+ #[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
+ pub use serve::*;
++#[cfg(all(feature = "wasi", feature = "component-model-async"))]
++pub use streams::*;
+ #[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
+ pub use transport::*;
+ pub use types::*;
+diff --git a/crates/c-api/src/component/streams.rs b/crates/c-api/src/component/streams.rs
+new file mode 100644
+index 0000000..45e070f
+--- /dev/null
++++ b/crates/c-api/src/component/streams.rs
+@@ -0,0 +1,382 @@
++//! A component call whose streams and futures cross as whole values: argument
++//! ends are filled before the call, result ends are read to their end.
++
++use super::wasmtime_component_val_t;
++use crate::component::blocking::{block, wasmtime_cancel_t};
++use crate::{WasmtimeStoreContextMut, WasmtimeStoreData, wasmtime_error_t};
++use std::mem;
++use std::pin::Pin;
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll};
++use tokio::sync::oneshot;
++use wasmtime::component::{
++    Func, FutureAny, FutureConsumer, FutureReader, Lift, Lower, Source, StreamAny, StreamConsumer,
++    StreamReader, StreamResult, Type, Val,
++};
++use wasmtime::{AsContextMut, Result, StoreContextMut, bail, format_err};
++
++/// An element of a stream or the value of a future that can cross.
++trait Element: Lift + Lower + Send + Sync + Unpin + 'static {
++    /// Whether reading several at once is bounded by their count alone.
++    const FIXED: bool = true;
++    /// What one element counts against the limit: what it costs the host
++    /// once it is a value of its own. A byte of a `stream<u8>` stays a byte.
++    const COST: usize = VALUE_COST;
++    fn from_val(value: Val) -> Result<Self>;
++    fn into_val(self) -> Val;
++    /// What this element counts against the limit.
++    fn weight(&self) -> usize {
++        Self::COST
++    }
++}
++
++const VALUE_COST: usize = 32;
++
++macro_rules! scalar_elements {
++    ($($t:ty => $v:ident $(costs $cost:literal)?,)*) => {$(
++        impl Element for $t {
++            $(const COST: usize = $cost;)?
++            fn from_val(value: Val) -> Result<Self> {
++                match value {
++                    Val::$v(x) => Ok(x),
++                    other => bail!("wrong element type: {other:?}"),
++                }
++            }
++            fn into_val(self) -> Val {
++                Val::$v(self)
++            }
++        }
++    )*};
++}
++
++scalar_elements! {
++    bool => Bool,
++    i8 => S8,
++    u8 => U8 costs 1,
++    i16 => S16,
++    u16 => U16,
++    i32 => S32,
++    u32 => U32,
++    i64 => S64,
++    u64 => U64,
++    f32 => Float32,
++    f64 => Float64,
++    char => Char,
++}
++
++impl Element for String {
++    const FIXED: bool = false;
++    fn from_val(value: Val) -> Result<Self> {
++        match value {
++            Val::String(x) => Ok(x),
++            other => bail!("wrong element type: {other:?}"),
++        }
++    }
++    fn into_val(self) -> Val {
++        Val::String(self)
++    }
++    fn weight(&self) -> usize {
++        Self::COST + self.len()
++    }
++}
++
++/// Runs `$body` with `$t` naming the Rust type of the payload `$ty`.
++macro_rules! with_element {
++    ($ty:expr, $t:ident => $body:expr) => {{
++        macro_rules! arm {
++            ($u:ty) => {{
++                type $t = $u;
++                $body
++            }};
++        }
++        match $ty {
++            Some(Type::Bool) => arm!(bool),
++            Some(Type::S8) => arm!(i8),
++            Some(Type::U8) => arm!(u8),
++            Some(Type::S16) => arm!(i16),
++            Some(Type::U16) => arm!(u16),
++            Some(Type::S32) => arm!(i32),
++            Some(Type::U32) => arm!(u32),
++            Some(Type::S64) => arm!(i64),
++            Some(Type::U64) => arm!(u64),
++            Some(Type::Float32) => arm!(f32),
++            Some(Type::Float64) => arm!(f64),
++            Some(Type::Char) => arm!(char),
++            Some(Type::String) => arm!(String),
++            other => Err(format_err!(
++                "unsupported stream or future payload: {other:?}"
++            )),
++        }
++    }};
++}
++
++/// What the result ends of one call may still bring in.
++struct Budget {
++    left: usize,
++    over: bool,
++}
++
++impl Budget {
++    fn take(&mut self, bytes: usize) -> Result<()> {
++        if bytes > self.left {
++            self.over = true;
++            bail!("stream result over its limit");
++        }
++        self.left -= bytes;
++        Ok(())
++    }
++}
++
++/// Collects a result stream; sends it once the writer is gone.
++struct Collect<T> {
++    items: Vec<T>,
++    budget: Arc<Mutex<Budget>>,
++    done: Option<oneshot::Sender<Vec<T>>>,
++}
++
++impl<T> Drop for Collect<T> {
++    fn drop(&mut self) {
++        if let Some(done) = self.done.take() {
++            let _ = done.send(mem::take(&mut self.items));
++        }
++    }
++}
++
++impl<T: Element, D> StreamConsumer<D> for Collect<T> {
++    type Item = T;
++
++    fn poll_consume(
++        self: Pin<&mut Self>,
++        _: &mut Context<'_>,
++        mut store: StoreContextMut<D>,
++        mut source: Source<'_, T>,
++        _: bool,
++    ) -> Poll<Result<StreamResult>> {
++        let this = self.get_mut();
++        let available = source.remaining(&mut store)?;
++        if available == 0 {
++            return Poll::Ready(Ok(StreamResult::Completed));
++        }
++        let mut budget = this.budget.lock().unwrap();
++        if T::FIXED {
++            // read no more than one element past what may still be kept
++            let room = (budget.left / T::COST).saturating_add(1);
++            let mut chunk = Vec::with_capacity(available.min(room));
++            source.read(&mut store, &mut chunk)?;
++            budget.take(chunk.len().saturating_mul(T::COST))?;
++            this.items.append(&mut chunk);
++        } else {
++            // one at a time: the size of the next one is the guest's choice
++            let mut one: Option<T> = None;
++            source.read(&mut store, &mut one)?;
++            if let Some(item) = one {
++                budget.take(item.weight())?;
++                this.items.push(item);
++            }
++        }
++        Poll::Ready(Ok(StreamResult::Completed))
++    }
++}
++
++/// Takes the value of a result future.
++struct Resolve<T> {
++    budget: Arc<Mutex<Budget>>,
++    done: Option<oneshot::Sender<T>>,
++}
++
++impl<T: Element, D> FutureConsumer<D> for Resolve<T> {
++    type Item = T;
++
++    fn poll_consume(
++        self: Pin<&mut Self>,
++        _: &mut Context<'_>,
++        mut store: StoreContextMut<D>,
++        mut source: Source<'_, T>,
++        _: bool,
++    ) -> Poll<Result<()>> {
++        let this = self.get_mut();
++        let mut one: Option<T> = None;
++        source.read(&mut store, &mut one)?;
++        if let Some(value) = one {
++            this.budget.lock().unwrap().take(value.weight())?;
++            if let Some(done) = this.done.take() {
++                let _ = done.send(value);
++            }
++        }
++        Poll::Ready(Ok(()))
++    }
++}
++
++/// The argument for a parameter of type `ty`.
++fn argument(
++    store: &mut StoreContextMut<'_, WasmtimeStoreData>,
++    ty: &Type,
++    value: &wasmtime_component_val_t,
++) -> Result<Val> {
++    match ty {
++        Type::Stream(stream) => {
++            let any = if let (Some(Type::U8), wasmtime_component_val_t::String(bytes)) =
++                (stream.ty(), value)
++            {
++                let reader = StreamReader::new(store.as_context_mut(), bytes.clone().take())?;
++                StreamAny::try_from_stream_reader(store.as_context_mut(), reader)?
++            } else {
++                let wasmtime_component_val_t::List(list) = value else {
++                    bail!("a stream argument is a list of its elements");
++                };
++                with_element!(stream.ty(), T => {
++                    let items = list
++                        .as_slice()
++                        .iter()
++                        .map(|x| Val::try_from(x).and_then(T::from_val))
++                        .collect::<Result<Vec<T>>>()?;
++                    let reader = StreamReader::new(store.as_context_mut(), items)?;
++                    StreamAny::try_from_stream_reader(store.as_context_mut(), reader)
++                })?
++            };
++            Ok(Val::Stream(any))
++        }
++        Type::Future(future) => with_element!(future.ty(), T => {
++            let item = T::from_val(Val::try_from(value)?)?;
++            let reader = FutureReader::new(store.as_context_mut(), async move {
++                Ok::<T, wasmtime::Error>(item)
++            })?;
++            Ok(Val::Future(FutureAny::try_from_future_reader(
++                store.as_context_mut(),
++                reader,
++            )?))
++        }),
++        _ => Val::try_from(value),
++    }
++}
++
++/// What a result turned out to be once its end was read.
++enum Outcome {
++    Value(Val),
++    Bytes(Vec<u8>),
++    Items(Vec<Val>),
++}
++
++impl From<Outcome> for wasmtime_component_val_t {
++    fn from(outcome: Outcome) -> Self {
++        match outcome {
++            Outcome::Value(v) => wasmtime_component_val_t::from(&v),
++            Outcome::Bytes(b) => wasmtime_component_val_t::String(b.into()),
++            Outcome::Items(items) => wasmtime_component_val_t::List(items.as_slice().into()),
++        }
++    }
++}
++
++async fn call(
++    func: &Func,
++    mut store: StoreContextMut<'_, WasmtimeStoreData>,
++    args: &[wasmtime_component_val_t],
++    results_len: usize,
++    budget: Arc<Mutex<Budget>>,
++) -> Result<Vec<Outcome>> {
++    let ty = func.ty(&store);
++    if ty.params().len() != args.len() || ty.results().len() != results_len {
++        bail!("wrong number of arguments or results");
++    }
++    let params = ty
++        .params()
++        .map(|(_, t)| t)
++        .zip(args)
++        .map(|(t, v)| argument(&mut store, &t, v))
++        .collect::<Result<Vec<_>>>()?;
++    let types = ty.results().collect::<Vec<_>>();
++    let func = *func;
++    store
++        .run_concurrent_trap_on_idle(async move |accessor| {
++            let mut results = vec![Val::Bool(false); results_len];
++            func.call_concurrent(accessor, &params, &mut results)
++                .await?;
++            let mut outcomes = Vec::with_capacity(results.len());
++            for (value, ty) in results.into_iter().zip(types) {
++                let dropped = || format_err!("the guest dropped a result end without a value");
++                outcomes.push(match (value, ty) {
++                    (Val::Stream(any), Type::Stream(stream)) => {
++                        macro_rules! collect {
++                            ($t:ty) => {{
++                                let (done, read) = oneshot::channel();
++                                accessor.with(|mut access| {
++                                    any.try_into_stream_reader::<$t>()?.pipe(
++                                        access.as_context_mut(),
++                                        Collect::<$t> {
++                                            items: Vec::new(),
++                                            budget: budget.clone(),
++                                            done: Some(done),
++                                        },
++                                    )
++                                })?;
++                                read.await.map_err(|_| dropped())?
++                            }};
++                        }
++                        if let Some(Type::U8) = stream.ty() {
++                            Outcome::Bytes(collect!(u8))
++                        } else {
++                            with_element!(stream.ty(), T => {
++                                Ok::<_, wasmtime::Error>(
++                                    collect!(T).into_iter().map(Element::into_val).collect(),
++                                )
++                            })
++                            .map(Outcome::Items)?
++                        }
++                    }
++                    (Val::Future(any), Type::Future(future)) => with_element!(future.ty(), T => {
++                        let (done, read) = oneshot::channel();
++                        accessor.with(|mut access| {
++                            any.try_into_future_reader::<T>()?.pipe(
++                                access.as_context_mut(),
++                                Resolve::<T> { budget: budget.clone(), done: Some(done) },
++                            )
++                        })?;
++                        let value = read.await.map_err(|_| dropped())?;
++                        Ok::<_, wasmtime::Error>(Outcome::Value(value.into_val()))
++                    })?,
++                    (value, _) => Outcome::Value(value),
++                });
++            }
++            Ok::<_, wasmtime::Error>(outcomes)
++        })
++        .await?
++}
++
++/// Like `wasmtime_component_func_call_blocking`, for a function whose
++/// parameters or results are streams or futures themselves.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wasmtime_component_func_call_streams_blocking(
++    func: &Func,
++    mut context: WasmtimeStoreContextMut<'_>,
++    args: *const wasmtime_component_val_t,
++    args_len: usize,
++    results: *mut wasmtime_component_val_t,
++    results_len: usize,
++    limit: usize,
++    over_limit: &mut bool,
++    cancel: &wasmtime_cancel_t,
++) -> Option<Box<wasmtime_error_t>> {
++    let c_args = unsafe { crate::slice_from_raw_parts(args, args_len) };
++    let c_results = unsafe { crate::slice_from_raw_parts_mut(results, results_len) };
++
++    let budget = Arc::new(Mutex::new(Budget {
++        left: limit,
++        over: false,
++    }));
++    let result = block(
++        cancel,
++        call(
++            func,
++            context.as_context_mut(),
++            c_args,
++            results_len,
++            budget.clone(),
++        ),
++    );
++    *over_limit = budget.lock().unwrap().over;
++    crate::handle_result(result, |outcomes| {
++        for (c_val, outcome) in std::iter::zip(c_results, outcomes) {
++            *c_val = outcome.into();
++        }
++    })
++}
+diff --git a/crates/wasmtime/src/runtime/component/concurrent.rs b/crates/wasmtime/src/runtime/component/concurrent.rs
+index bb20bb8..3d54d5f 100644
+--- a/crates/wasmtime/src/runtime/component/concurrent.rs
++++ b/crates/wasmtime/src/runtime/component/concurrent.rs
+@@ -1302,7 +1302,10 @@ impl<T> StoreContextMut<'_, T> {
+         self.do_run_concurrent(fun, false).await
+     }
+ 
+-    pub(super) async fn run_concurrent_trap_on_idle<R>(
++    /// Like [`Self::run_concurrent`], but fails with a deadlock trap when the
++    /// event loop can make no further progress. For the C API.
++    #[doc(hidden)]
++    pub async fn run_concurrent_trap_on_idle<R>(
+         self,
+         fun: impl AsyncFnOnce(&Accessor<T>) -> R,
+     ) -> Result<R> {

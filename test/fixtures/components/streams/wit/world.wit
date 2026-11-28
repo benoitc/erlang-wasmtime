@@ -1,0 +1,29 @@
+package local:streams;
+
+world streams {
+    export run: interface {
+        make-stream: async func(byte: u8, chunks: u32, size: u32) -> stream<u8>;
+        sum-stream: async func(s: stream<u8>) -> u32;
+        echo: async func(s: stream<u8>) -> stream<u8>;
+        make-future: async func(x: u32) -> future<u32>;
+        read-future: async func(f: future<u32>) -> u32;
+        greet: async func(name: future<string>) -> future<string>;
+        echo-char: async func(c: future<char>) -> future<char>;
+        pass: async func(s: stream<u8>) -> stream<u8>;
+        pass-strings: async func(s: stream<string>) -> stream<string>;
+        pass-future: async func(f: future<u32>) -> future<u32>;
+        ignore: async func(s: stream<u8>, f: future<u32>) -> u32;
+        keep: async func(s: stream<u8>);
+        read-kept: async func() -> u32;
+        make-strings: async func(n: u32, size: u32) -> stream<string>;
+        join: async func(parts: stream<string>) -> string;
+        echo-s64: async func(s: stream<s64>) -> stream<s64>;
+        echo-f64: async func(s: stream<f64>) -> stream<f64>;
+        echo-bools: async func(s: stream<bool>) -> stream<bool>;
+        pairs: async func() -> stream<tuple<u32, u32>>;
+        stuck: async func() -> u32;
+        stuck-stream: async func() -> stream<u8>;
+        trap-stream: async func() -> stream<u8>;
+        written: async func() -> u32;
+    }
+}

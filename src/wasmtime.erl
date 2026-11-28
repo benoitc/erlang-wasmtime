@@ -114,6 +114,7 @@ on an instance at a time; concurrent callers are queued.
 -define(DEFAULT_MEMORY_LIMIT, 256 * 1024 * 1024).
 -define(DEFAULT_HOST_TIMEOUT, 30000).
 -define(DEFAULT_INBOX_LIMIT, 16 * 1024 * 1024).
+-define(DEFAULT_STREAM_LIMIT, 8 * 1024 * 1024).
 
 %% `handle` is the NIF resource, `ref` the reference carried by every message
 %% the instance thread sends to a caller.
@@ -212,7 +213,8 @@ components.md). See building.md, "Runtime-only builds".
     wasi_p3 := boolean(),
     wasi_limits := boolean(),
     wasi_http_serve := boolean(),
-    wasi_http_transport := boolean()
+    wasi_http_transport := boolean(),
+    component_streams := boolean()
 }.
 
 -doc """
@@ -404,6 +406,7 @@ A value type, spelled as erlang_wasm does. A reference to a concrete
     compatibility_key => term(),
     resource_limit => non_neg_integer() | infinity,
     transfer_limit => non_neg_integer() | infinity,
+    stream_limit => non_neg_integer() | infinity,
     stream => pid(),
     inbox_limit => pos_integer()
 }.
@@ -885,6 +888,10 @@ memory at most. Options:
 - `transfer_limit` (components): how many bytes one call may copy from the
   component to the host, 128 MiB when left out; past it,
   `kind => hostcall_fuel`. A list of bytes counts about 32 per byte.
+- `stream_limit` (components): how many bytes the streams and futures one
+  call returns may hold, 8 MiB when left out; past it, `{exhaustion,
+  stream_limit}`. A byte of a `stream<u8>` counts 1, any other element 32,
+  a string its length besides.
 - `profile`: `plugin` or `script`, erlang_wasm's compile tiers. Accepted and
   without effect: Wasmtime has one tier.
 - `snapshotable`: `true` to allow `snapshot/1,2` on the instance. The module
@@ -970,10 +977,10 @@ check_call_limits(Opts) ->
         Keys -> invalid_limits(Keys)
     end.
 
-%% `resource_limit` and `transfer_limit` bound what a component asks of the
-%% host; a core module has neither.
+%% `resource_limit`, `transfer_limit` and `stream_limit` bound what a
+%% component asks of the host; a core module has none of them.
 check_component_limits(Kind, Opts) ->
-    Given = maps:with([resource_limit, transfer_limit], Opts),
+    Given = maps:with([resource_limit, transfer_limit, stream_limit], Opts),
     Count = fun
         (infinity) -> true;
         (N) -> is_integer(N) andalso N >= 0
@@ -1140,6 +1147,7 @@ nif_options(Mod, Imports, Opts, Wasi) ->
         shim => stdin_shim(Mod, Wasi),
         resource_limit => component_limit(resource_limit, Opts),
         transfer_limit => component_limit(transfer_limit, Opts),
+        stream_limit => stream_limit(Opts),
         fuel => maps:get(fuel, Opts, undefined)
     }.
 
@@ -1206,6 +1214,12 @@ default_instances(Mod) ->
 %% -1: Wasmtime's own
 component_limit(Key, Opts) ->
     case maps:get(Key, Opts, infinity) of
+        infinity -> -1;
+        N -> N
+    end.
+
+stream_limit(Opts) ->
+    case maps:get(stream_limit, Opts, ?DEFAULT_STREAM_LIMIT) of
         infinity -> -1;
         N -> N
     end.

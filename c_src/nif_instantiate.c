@@ -314,13 +314,14 @@ static ERL_NIF_TERM parse_options(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM
     ERL_NIF_TERM key;
     const char *name;
     ErlNifSInt64 *dst;
-  } limits[6] = {{atom_memory_limit, "memory_limit", &o->memory_limit},
+  } limits[7] = {{atom_memory_limit, "memory_limit", &o->memory_limit},
                  {atom_max_tables, "max_tables", &o->max_tables},
                  {atom_max_table_elements, "max_table_elements", &o->max_table_elements},
                  {atom_max_instances, "max_instances", &o->max_instances},
                  {mk_atom(env, "resource_limit"), "resource_limit", &o->resource_limit},
-                 {mk_atom(env, "transfer_limit"), "transfer_limit", &o->transfer_limit}};
-  for (int i = 0; i < 6; i++)
+                 {mk_atom(env, "transfer_limit"), "transfer_limit", &o->transfer_limit},
+                 {mk_atom(env, "stream_limit"), "stream_limit", &inst->wasm.stream_limit}};
+  for (int i = 0; i < 7; i++)
     if (!enif_get_map_value(env, map, limits[i].key, &v) || !enif_get_int64(env, v, limits[i].dst))
       return opt_error(out, limits[i].name);
   if (!enif_get_map_value(env, map, atom_host_timeout, &v) ||

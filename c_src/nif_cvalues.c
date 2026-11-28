@@ -535,6 +535,71 @@ int ctype_crosses(const wasmtime_component_valtype_t *ty) {
   }
 }
 
+/* ------------------------------------------------- streams and futures */
+
+static int plain_payload(const wasmtime_component_valtype_t *ty) {
+  switch (ty->kind) {
+  case WASMTIME_COMPONENT_VALTYPE_BOOL:
+  case WASMTIME_COMPONENT_VALTYPE_S8:
+  case WASMTIME_COMPONENT_VALTYPE_S16:
+  case WASMTIME_COMPONENT_VALTYPE_S32:
+  case WASMTIME_COMPONENT_VALTYPE_S64:
+  case WASMTIME_COMPONENT_VALTYPE_U8:
+  case WASMTIME_COMPONENT_VALTYPE_U16:
+  case WASMTIME_COMPONENT_VALTYPE_U32:
+  case WASMTIME_COMPONENT_VALTYPE_U64:
+  case WASMTIME_COMPONENT_VALTYPE_F32:
+  case WASMTIME_COMPONENT_VALTYPE_F64:
+  case WASMTIME_COMPONENT_VALTYPE_CHAR:
+  case WASMTIME_COMPONENT_VALTYPE_STRING: return 1;
+  default: return 0;
+  }
+}
+
+int cstream_type(const wasmtime_component_valtype_t *ty, wasmtime_component_valtype_t *payload) {
+  bool has;
+  if (ty->kind == WASMTIME_COMPONENT_VALTYPE_STREAM)
+    has = wasmtime_component_stream_type_ty(ty->of.stream, payload);
+  else if (ty->kind == WASMTIME_COMPONENT_VALTYPE_FUTURE)
+    has = wasmtime_component_future_type_ty(ty->of.future, payload);
+  else
+    return 0;
+  if (!has) return -1;
+  if (plain_payload(payload)) return 1;
+  wasmtime_component_valtype_delete(payload);
+  return -1;
+}
+
+/* The argument for a stream or future parameter, in the form
+ * wasmtime_component_func_call_streams_blocking takes: a stream<u8> is the
+ * bytes of a string (not checked as UTF-8), another stream a list, a future
+ * its value. */
+const char *term_to_cstream(ErlNifEnv *env, instance_t *inst, ERL_NIF_TERM t,
+                            const wasmtime_component_valtype_t *ty,
+                            const wasmtime_component_valtype_t *payload,
+                            wasmtime_component_val_t *out) {
+  blank(out);
+  if (ty->kind == WASMTIME_COMPONENT_VALTYPE_FUTURE)
+    return term_to_cval(env, inst, t, payload, out);
+  if (payload->kind == WASMTIME_COMPONENT_VALTYPE_U8) {
+    ErlNifBinary bin;
+    if (!enif_inspect_binary(env, t, &bin)) return "expected a binary for a stream<u8>";
+    out->kind = WASMTIME_COMPONENT_STRING;
+    set_name(&out->of.string, (const char *)bin.data, bin.size);
+    return NULL;
+  }
+  unsigned n;
+  if (!enif_get_list_length(env, t, &n)) return "expected a list for a stream";
+  out->kind = WASMTIME_COMPONENT_LIST;
+  wasmtime_component_vallist_new_uninit(&out->of.list, n);
+  for (size_t i = 0; i < n; i++) blank(&out->of.list.data[i]);
+  const char *err = NULL;
+  ERL_NIF_TERM h, l = t;
+  for (size_t i = 0; !err && enif_get_list_cell(env, l, &h, &l); i++)
+    err = term_to_cval(env, inst, h, payload, &out->of.list.data[i]);
+  return err;
+}
+
 /* ---------------------------------------------------- value to term */
 
 /* `ty` may be NULL when unknown (a list of u8 is then a list of integers). */

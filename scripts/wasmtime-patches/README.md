@@ -39,6 +39,11 @@ upstream made it unnecessary.
   handed to the embedder, answered later from any thread, and a switch that
   refuses host names. A name that does not resolve is now `DNS-error`.
 
+- `0008-c-api-component-streams.patch`: a call that takes and returns streams
+  and futures as whole values, of booleans, numbers, chars and strings, with a
+  limit on what comes back. Makes Wasmtime's deadlock-detecting event loop
+  public, so the C API can run on it.
+
 Wasmtime 51 continues the reset scan past a full result buffer itself, which
 a second patch did for 48.
 

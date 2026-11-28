@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Components can take and return streams and futures: you pass and get their
+  whole content, up to `stream_limit` bytes for results (8 MiB by default).
 - `wasmtime_adapter_conformance` checks that a worker adapter behaves as the
   worker expects.
 - A rewritten staged file now counts once against the staging limits, and an

@@ -152,9 +152,11 @@ call(Inst, Export, {_Params, _Result}, Args) -> wasmtime:call(Inst, Export, Args
 call_async(Inst, Export, Sig, Args) -> call_async(Inst, Export, Sig, Args, #{}).
 
 -doc """
-erlang_wasm's `call_async/5`, for an `async func` export. `Opts` take
-`timeout` and `fuel`; erlang_wasm's stream and future producers and
-`wait_hook` are refused.
+erlang_wasm's `call_async/5`, for an `async func` export. A `stream<u8>`
+argument is a binary, another stream a list and a future its value, and a
+result stream or future comes back the same way (see the components guide).
+`Opts` take `timeout` and `fuel`; erlang_wasm's `wait_hook` is refused, and
+so are its `{producer, Fun}` and `{ready_before, Value}` arguments.
 """.
 -spec call_async(wasmtime:instance(), iodata(), {term(), term()}, [term()], map()) ->
     {ok, term()} | wasmtime:error().

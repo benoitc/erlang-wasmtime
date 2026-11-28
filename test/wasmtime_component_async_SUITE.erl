@@ -156,12 +156,14 @@ reference_types_off(_) ->
 
 %% ------------------------------------------------------- what cannot cross
 
-%% A synchronous export returning the readable end of a stream it makes.
+%% A synchronous export returning the readable end of a stream it makes, of
+%% elements that cannot cross (wasmtime_component_streams_SUITE has those
+%% that can).
 stream_export(Result) ->
     iolist_to_binary([
         ~"""
         (component
-          (type $s (stream u8))
+          (type $s (stream (tuple u32 u32)))
           (core func $new (canon stream.new $s))
           (core module $m
             (import "" "new" (func $new (result i64)))
@@ -202,7 +204,7 @@ stream_param_refused(_) ->
     Mod = compile(
         ~"""
     (component
-      (type $s (stream u8))
+      (type $s (stream (tuple u32 u32)))
       (core module $m (func (export "f") (param i32)))
       (core instance $i (instantiate $m))
       (func (export "f") (param "s" $s) (canon lift (core func $i "f"))))

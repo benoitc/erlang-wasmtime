@@ -233,6 +233,11 @@ is a `reactor` over that module is restored from the image.
 result with `wasmtime_script_worker:channel_write/2` to `channels.result` of
 its environment.
 
+Check your adapter with `wasmtime_adapter_conformance`: a Common Test suite
+runs its cases, `base_cases/0` and those your `by_capability` fixtures ask
+for, against workers it starts. `test/wasmtime_conformance_SUITE.erl` is a
+suite to copy; the module's documentation lists the fixtures.
+
 What differs from an erlang_wasm adapter: WASI is an instantiate option
 here, so `prepare/3` and the capture answer `options => #{wasi => ...}`,
 without `stdout` and `stderr`, which the worker captures.

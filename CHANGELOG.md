@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `wasmtime_adapter_conformance` checks that a worker adapter behaves as the
+  worker expects.
+- A rewritten staged file now counts once against the staging limits, and an
+  adapter that asks to run nothing gets an error.
 - Breaking: a script worker's request is cleaned up after it is answered, not
   before. Too many waiting cleanups refuse new requests with
   `cleanup_saturated`, and `cleanup_stats/0` shows them.

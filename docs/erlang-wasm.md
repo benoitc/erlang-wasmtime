@@ -213,7 +213,7 @@ Keep this code on one runtime:
 | WASI import maps you change or wrap | Wasmtime implements WASI itself |
 | `wasi_http_h1`, HTTP/2, HTTP rules by host name, `wasi:nn` | not available here |
 | `max_sockets` or `timeout` in a network grant | refused here |
-| cleanup action registration, the conformance kit | not available here |
+| cleanup action registration, and the conformance cases about it | not available here |
 
 ## Notes
 

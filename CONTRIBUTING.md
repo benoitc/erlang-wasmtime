@@ -94,6 +94,7 @@ The order the code enforces, with one file per step:
    | `wasmtime_listener_SUITE` | `wasmtime_http_listener` over raw sockets: responses, limits, requests it refuses |
    | `wasmtime_reactor_SUITE` | the snapshot adapters; CPython needs `WASMTIME_LANG_DIR` |
    | `wasmtime_reaper_SUITE` | script workers' cleanup: bounds, dead workers, earlier runs |
+   | `wasmtime_conformance_SUITE` | the conformance kit against the test and snapshot adapters |
    | `wasmtime_actor_SUITE` | `wasmtime_actor`, with erlang_wasm's suite and guest |
    | `wasmtime_parity_SUITE` | what erlang_wasm offers and where it stands here; set `ERLANG_WASM_DIR` to a built erlang_wasm checkout to compare the two |
    | `wasmtime_wasi3_SUITE` | WASI 0.3 commands, with Wasmtime's own test programs |

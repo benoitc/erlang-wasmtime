@@ -53,6 +53,11 @@ execute(Worker, Ref, #{adapter := Adapter, artifact := Artifact, request := Requ
                 prepared_state(Worker, Ref, Job, A),
                 refuse(Error)
         end,
+    _ =
+        maps:get(invoke, Spec) =:= [] andalso
+            refuse(
+                wasmtime_worker_error:adapter(adapter_failure, ~"the spec runs nothing", #{})
+            ),
     Inst = instantiate(Spec, Made),
     try
         Result = invoke(maps:get(invoke, Spec), Inst, Adapter, AState, Job, []),
@@ -112,7 +117,7 @@ environment(Needs, #{dir := Dir, limits := Limits, deadline := Deadline}) ->
          || Name := M <- maps:get(mounts, Needs, #{})
         },
     [ok = filelib:ensure_path(Host) || _ := #{host_dir := Host} <- Mounts],
-    put(staged, {0, 0}),
+    put(staged, #{}),
     Bound = maps:get(max_result_bytes, Limits, infinity),
     put(?RESULT, {[], 0}),
     #{
@@ -123,25 +128,26 @@ environment(Needs, #{dir := Dir, limits := Limits, deadline := Deadline}) ->
         stage => fun(Mount, Path, Bytes) -> stage(Mounts, Limits, Mount, Path, Bytes) end
     }.
 
+%% A file rewritten counts once, at its last size.
 stage(Mounts, Limits, Mount, Path, Bytes) ->
     Data = iolist_to_binary(Bytes),
-    {Count, Total} = get(staged),
+    Staged = (get(staged))#{{Mount, Path} => byte_size(Data)},
+    Count = map_size(Staged),
+    Total = lists:sum(maps:values(Staged)),
     MaxBytes = maps:get(max_staged_bytes, Limits, infinity),
     MaxFiles = maps:get(max_staged_files, Limits, infinity),
     case {Mounts, safe_path(Path)} of
-        {#{Mount := #{host_dir := Host}}, true} when
-            Count + 1 =< MaxFiles, Total + byte_size(Data) =< MaxBytes
-        ->
+        {#{Mount := #{host_dir := Host}}, true} when Count =< MaxFiles, Total =< MaxBytes ->
             File = filename:join(Host, Path),
             ok = filelib:ensure_dir(File),
             ok = file:write_file(File, Data),
-            put(staged, {Count + 1, Total + byte_size(Data)}),
+            _ = put(staged, Staged),
             ok;
         {#{Mount := _}, true} ->
             {error,
                 wasmtime_worker_error:worker(
                     insufficient_limit, ~"staging past the worker's bound", #{
-                        limit => staged, files => Count + 1, bytes => Total + byte_size(Data)
+                        limit => staged, files => Count, bytes => Total
                     }
                 )};
         _ ->

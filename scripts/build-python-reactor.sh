@@ -51,11 +51,11 @@ command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
 # times the size and still works, so a warning would scroll past and leave a
 # fixture that differs from the one PYTHON.md records without anyone noticing.
 WASM_OPT="${WASM_OPT:-$(command -v wasm-opt || true)}"
-[ -n "$WASM_OPT" ] && [ -x "$WASM_OPT" ] || {
+if [ -z "$WASM_OPT" ] || [ ! -x "$WASM_OPT" ]; then
     echo "wasm-opt not found; install binaryen or set WASM_OPT" >&2
     echo "  https://github.com/WebAssembly/binaryen/releases" >&2
     exit 1
-}
+fi
 
 # A fixed path rather than a temporary one, because the artifact embeds it: two
 # builds from the same checkout then agree, which is the most a build that
@@ -125,8 +125,10 @@ rm -rf "$PYLIB"
 mkdir -p "$PYLIB"
 (cd "$B" && make install DESTDIR="$WORK/install" >/dev/null 2>&1) || true
 cp -R "$WORK/install/usr/local/lib/python$XY" "$PYLIB/"
-(cd "$PYLIB/python$XY" && rm -rf test idlelib tkinter turtledemo pydoc_data \
-     ensurepip site-packages "config-$XY-wasm32-wasi" || true)
+for dir in test idlelib tkinter turtledemo pydoc_data ensurepip site-packages \
+    "config-$XY-wasm32-wasi"; do
+    rm -rf "$PYLIB/python$XY/$dir"
+done
 find "$PYLIB" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 find "$PYLIB" -name tests -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -145,10 +147,10 @@ find "$PYLIB" -name tests -type d -prune -exec rm -rf {} + 2>/dev/null || true
 echo "compiling the standard library"
 HOSTPY="$(find "$WORK/cpython/cross-build" -maxdepth 2 -name python.exe \
     ! -path '*wasm32*' | head -n 1)"
-[ -n "$HOSTPY" ] && [ -x "$HOSTPY" ] || {
+if [ -z "$HOSTPY" ] || [ ! -x "$HOSTPY" ]; then
     echo "no host python.exe under $WORK/cpython/cross-build" >&2
     exit 1
-}
+fi
 "$HOSTPY" -I -m compileall -q -j0 -o 0 \
     --invalidation-mode unchecked-hash -s "$PYLIB" -p /lib "$PYLIB" || {
     echo "compileall failed on $PYLIB" >&2

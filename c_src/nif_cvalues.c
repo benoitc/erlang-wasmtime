@@ -122,6 +122,9 @@ static wasmtime_component_resource_any_t *get_resource(ErlNifEnv *env, instance_
 }
 
 void resources_free(instance_t *inst) {
+#if NIF_HAVE_ASYNC_API
+  if (inst->wasm.channels) ends_free(inst);
+#endif
   for (uint32_t i = 0; i < inst->wasm.nres; i++)
     if (inst->wasm.res[i]) wasmtime_component_resource_any_delete(inst->wasm.res[i]);
   enif_free(inst->wasm.res);

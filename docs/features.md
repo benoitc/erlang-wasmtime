@@ -24,6 +24,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Components | compiled, validated, precompiled, pooled like modules; `module_kind/1`; `call/3,4` by `Export` or `Interface#Function`, `{ok, Value}`; erlang_wasm's term mapping for every WIT value; host imports keyed `{Interface, Function}` (raw `{ok, [V]}` funs or erlang_wasm's typed `import_fun/2`); resources as integer handles, `drop_resource/2,3`; see [components](components.md) |
 | WASI 0.3 | linked beside 0.2 for components with a `wasi` option, on libraries with this project's patches (`features/0`, `wasi_p3`): commands through `run/1,2`, the same options, `wasi:http` client under an `http` grant; see [WASI 0.3](wasi-0-3.md) |
 | Streams and futures | a `stream<T>` or `future<T>` parameter or result as a whole value, `T` a boolean, number or string, bounded by `stream_limit`; libraries with this project's patches (`features/0`, `component_streams`); see [components](components.md#pass-streams-and-futures) |
+| Reading streams as they are written | `wasmtime_component:start_async/4,5`, `pump/2` and `wasmtime_async` `host_read/3`, `host_future_await/2`, `host_sink/2,3`, `host_close/1`, one chunk in flight per end; `features/0`, `component_live_streams` |
 | Component async | `async func` exports through `call/3,4` and `async func` imports as host functions, on libraries with this project's patches (`features/0`, `component_async`); see [components](components.md) |
 | Host resources | a `resource` in an interface the import map serves is the host's: `wasmtime_component:host_new/2,3`, `host_get/1`, `host_update/2`, `host_drop/1`, `host_live/0`; the guest's drop removes the entry, or calls your `[resource-drop]<name>` fun |
 | WASI 0.2 | for components with a `wasi` option: the same keys as preview 1, `run/1,2`, streamed stdin and stdout, `clocks => monotonic` traps the wall clock (`kind => clock_refused`); `http` grants `wasi:http/outgoing-handler`, to any server or to listed addresses, on full builds; `network` grants `wasi:sockets` the same way; `initial_cwd` |
@@ -136,6 +137,9 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | A value that does not fit a component type (bad UTF-8, surrogate char, out of range, unknown case or flag, missing field) | `link`, `argument_type` |
 | A dropped or unknown resource handle | `link`, `badarg` or `argument_type` |
 | An `error-context`; a `stream` or `future` of a compound type, nested in another type, or taken or returned by a host import; any of them on a library without `component_streams` | `link`, `unsupported_type` |
+| `host_read/3` on a guest that can write nothing before you act; on an end closed or read to its end | `{error, async_deadlock}` or `{error, unknown_end}` |
+| `start_async/4` of an export that cannot reach its result | `trap`, `async_deadlock`; the instance is spent |
+| `start_async/4` on a library without `component_live_streams` | `link`, `unavailable` |
 | Result streams and futures holding more than `stream_limit` | `exhaustion`, `stream_limit` |
 | A component that waits for something nobody will give it | `trap`, `async_deadlock` |
 | A component call after it was interrupted | `link`, `interrupted_instance` |
@@ -224,10 +228,13 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
   or future is a boolean, number or string: moving another type through
   Wasmtime needs its Rust type at build time, which a type read from a
   component does not have. erlang_wasm passes any payload.
-- **Live stream handles.** A call gives and returns whole streams: no reading
-  a result while the guest writes it, and no stream or future from a host
-  function. erlang_wasm has `start_async/4`, `pump/2` and the `wasm_async`
-  host ends.
+- **Writing streams as the guest reads.** Arguments are given whole and a
+  stream or future cannot come from a host function. erlang_wasm has
+  `host_stream/1`, `host_future/1`, `host_write/3` and
+  `host_future_resolve/2`. A host end here is an opaque term that belongs to
+  its instance, where erlang_wasm's is an integer of the owning process, and
+  the number `pump/2` answers counts the ends the guest waits on rather than
+  the tasks left.
 - **`preinit/3` for components.** Core modules only; componentize-py
   pre-initializes what it builds.
 - **Cleanup actions and a journal.** erlang_wasm lets an adapter register

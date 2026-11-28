@@ -113,6 +113,36 @@ __attribute__((weak)) wasmtime_error_t *wasmtime_component_func_call_streams_blo
     const wasmtime_component_func_t *func, wasmtime_context_t *context,
     const wasmtime_component_val_t *args, size_t args_size, wasmtime_component_val_t *results,
     size_t results_size, size_t limit, bool *over_limit, const wasmtime_cancel_t *cancel);
+typedef struct wasmtime_component_channels_t wasmtime_component_channels_t;
+typedef struct wasmtime_component_channel_t wasmtime_component_channel_t;
+#ifndef WASMTIME_CHANNELS_READY
+/* as in the patched wasmtime/component/streams.h */
+#define WASMTIME_CHANNELS_READY 0
+#define WASMTIME_CHANNELS_IDLE 1
+#define WASMTIME_CHANNELS_TIMEOUT 2
+#define WASMTIME_CHANNELS_FINISHED 3
+#define WASMTIME_CHANNEL_DATA 0
+#define WASMTIME_CHANNEL_END 1
+#define WASMTIME_CHANNEL_EMPTY 2
+#endif
+__attribute__((weak)) wasmtime_component_channels_t *wasmtime_component_channels_new(void);
+__attribute__((weak)) void
+wasmtime_component_channels_delete(wasmtime_component_channels_t *channels);
+__attribute__((weak)) size_t
+wasmtime_component_channels_parked(const wasmtime_component_channels_t *channels);
+__attribute__((weak)) void wasmtime_component_channel_delete(wasmtime_component_channel_t *channel);
+__attribute__((weak)) wasmtime_error_t *wasmtime_component_func_start_blocking(
+    const wasmtime_component_func_t *func, wasmtime_context_t *context,
+    const wasmtime_component_channels_t *channels, const wasmtime_component_val_t *args,
+    size_t args_size, wasmtime_component_val_t *results, size_t results_size,
+    wasmtime_component_channel_t **channel_out, bool *stuck, const wasmtime_cancel_t *cancel);
+__attribute__((weak)) wasmtime_error_t *wasmtime_component_channels_wait_blocking(
+    wasmtime_context_t *context, const wasmtime_component_channels_t *channels,
+    const wasmtime_component_channel_t *const *waited, size_t waited_len, int64_t timeout_ms,
+    uint8_t *outcome, size_t *index, const wasmtime_cancel_t *cancel);
+__attribute__((weak)) uint8_t
+wasmtime_component_channel_take(const wasmtime_component_channel_t *channel, bool is_future,
+                                size_t max, wasmtime_component_val_t *out);
 __attribute__((weak)) wasmtime_error_t *
 wasmtime_component_resource_any_drop_blocking(wasmtime_context_t *context,
                                               const wasmtime_component_resource_any_t *resource,
@@ -148,6 +178,13 @@ extern ERL_NIF_TERM atom_ok, atom_error, atom_true, atom_false, atom_compiler, a
     atom_host_timeout, atom_host, atom_inbox_limit, atom_shim, atom_args, atom_env, atom_dirs,
     atom_stdin, atom_output_limit, atom_clocks, atom_monotonic, atom_all, atom_detail, atom_name,
     atom_reason, atom_wasi_exit, atom_module, atom_fuel, atom_caller;
+
+/* The host's end of a result stream or future (nif_channel.c). */
+typedef struct end {
+  uint64_t id;
+  struct wasmtime_component_channel_t *channel;
+  int is_future;
+} end_t;
 
 /* -------------------------------------------------------------- types -- */
 /* wasm_valtype_kind aborts the process on v128 and on non-nullable references
@@ -316,6 +353,14 @@ typedef struct instance {
     /* bytes the result streams and futures of one call may bring in, -1:
      * unlimited (nif_component.c) */
     ErlNifSInt64 stream_limit;
+#if NIF_HAVE_ASYNC_API
+    /* The result streams and futures the host reads as they are written
+     * (nif_channel.c). Owned: deleted with the store. */
+    struct wasmtime_component_channels_t *channels;
+    struct end *ends;
+    uint32_t nends, capends;
+    uint64_t last_end;
+#endif
     /* Where outgoing HTTP requests go (nif_http.c), NULL without a
      * transport. Owned by the store: gone when the store is. */
     struct http_channel *transport;
@@ -437,6 +482,14 @@ ERL_NIF_TERM component_instantiate(instance_t *inst, ErlNifEnv *env, ERL_NIF_TER
                                    int monotonic, ErlNifEnv *out);
 ERL_NIF_TERM component_call(instance_t *inst, req_t *req, ErlNifEnv *out);
 ERL_NIF_TERM component_arm(instance_t *inst, req_t *req, ErlNifEnv *out);
+#if NIF_HAVE_ASYNC_API
+wasmtime_component_channels_t *instance_channels(instance_t *inst);
+ERL_NIF_TERM end_add(instance_t *inst, ErlNifEnv *out, wasmtime_component_channel_t *channel,
+                     int is_future);
+ERL_NIF_TERM end_request(instance_t *inst, req_t *req, const ERL_NIF_TERM *name, int arity,
+                         ErlNifEnv *out);
+void ends_free(instance_t *inst);
+#endif
 void note_cancel(instance_t *inst, const wasmtime_error_t *e);
 ERL_NIF_TERM serve_component(instance_t *inst, req_t *req, ERL_NIF_TERM request, ErlNifEnv *out);
 ERL_NIF_TERM component_items(ErlNifEnv *env, module_res_t *m, int exports);
@@ -468,6 +521,7 @@ int async_available(void);
 int wasi3_available(void);
 int serve_available(void);
 int streams_available(void);
+int channels_available(void);
 int transport_available(void);
 int set_transport(instance_t *inst, const ErlNifPid *target);
 void transport_target(instance_t *inst, const ErlNifPid *target);

@@ -8,7 +8,8 @@ Built binaries, so the suite needs no Rust toolchain.
   resolves a name, `httpget` sends a request through `wasi:http`, `hostres`
   uses a resource the host defines (`example:kv/store`). `cwd` prints the
   initial directory it is given. `streams` takes and returns streams and
-  futures (`wasmtime_component_streams_SUITE`).
+  futures (`wasmtime_component_streams_SUITE`,
+  `wasmtime_component_live_SUITE`).
 - The others come from erlang_wasm (`test/fixtures/component/<name>`, built
   by its `scripts/build-component-fixture.sh`, commit 0332a17), so both
   runtimes are tested against the same guests and the same expected terms:

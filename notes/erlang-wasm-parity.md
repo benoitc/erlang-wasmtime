@@ -23,7 +23,9 @@ function neither lists. Update both together.
 | `wasm_engine`: `page_limit/0`, `set_page_limit/1`, `pages_in_use/0`, `stats/0` | `wasmtime_engine` | phase 7, spike |
 | `wasm_component`: `host_*` | `wasmtime_component` | done |
 | `wasm_component`: `decode`, `prepare`, `instantiate`, `call`, `call_async`, `destroy`, `exports`, `drop_resource`, `import_fun` | `wasmtime_component` | done |
-| `wasm_component`: `start_async`, `pump` | `wasmtime_component` | phase 6 |
+| `wasm_component`: `start_async`, `pump` | `wasmtime_component` | done; `pump` counts the ends waited on, not the tasks |
+| `wasm_async`: `host_read`, `host_future_await`, `host_sink`, `host_close` | `wasmtime_async` | done; ends are opaque terms of their instance |
+| `wasm_async`: `host_stream`, `host_future`, `host_write`, `host_future_resolve` | `wasmtime_async` | phase 6 |
 | `wasm_component`: `snapshot`, `restore`, `acquire`, `release` | none | refused: no component snapshots |
 | `wasi`: `run`, `imports` | `wasmtime_wasi` | done; `imports` carries the configuration, not functions |
 | `wasi_preview1`: `exit_code`, `imports/1` | `wasmtime_wasi_preview1` | done |
@@ -46,7 +48,7 @@ function neither lists. Update both together.
 | `wasm_javascript_command`, `wasm_python_command` | `wasmtime_*_command` | done |
 | `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |
 | `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | done; cases about the journal, registered actions and a suspended reaper left out |
-| `wasm_jit`, `wasm_code_cache`, `wasm_async`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); streams phase 6; shared memory phase 7 |
+| `wasm_jit`, `wasm_code_cache`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); shared memory phase 7 |
 
 ## Options
 
@@ -84,7 +86,7 @@ runs the same failing calls on both runtimes.
 | `memory_size/1`, `validate/1`, `func_type_of/2` | done |
 | start section bounded by `timeout` | done |
 | linking non-function externs across instances | refused |
-| streams and futures | phase 6 (`stream<u8>` first); compound elements and `error-context` refused |
+| streams and futures | whole values, reading results and sinks done; writing as the guest reads, phase 6; compound elements and `error-context` refused |
 | unversioned WASI imports | phase 7 |
 | WASI 0.3 cooperative threads, NaN payloads, `wasi_unstable` | phase 7, spikes |
 

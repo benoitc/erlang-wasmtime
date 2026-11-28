@@ -201,7 +201,6 @@ Notes:
   task of that instance moves.
 - A task still running when its function returned its result moves only
   during a later call into the instance.
-- erlang_wasm's `start_async/4` and `pump/2` have no counterpart.
 - `timeout`, `interrupt/1` and a dead caller stop a call wherever it waits,
   in the guest, on a timer or on a socket. The instance cannot be entered
   again afterwards.
@@ -249,6 +248,70 @@ Notes:
   `async_deadlock`.
 - It needs a library with this project's patches (`features/0`,
   `component_streams`).
+
+## Read a stream while the guest writes
+
+`wasmtime_component:start_async/4,5` returns as soon as the export has its
+result. A `stream` or `future` in it is your end, which you read with
+`wasmtime_async` while the guest's task goes on:
+
+```erlang
+Sig = {[u8, u32, u32], {stream, u8}},
+{ok, Body} = wasmtime_component:start_async(I, ~"make-stream", Sig, [1, 100, 65536]),
+{ok, First} = wasmtime_async:host_read(Body, 65536, 5000),
+Rest = read(Body),
+ok = wasmtime_async:host_close(Body).
+
+read(Body) ->
+    case wasmtime_async:host_read(Body, 65536, 5000) of
+        {ok, Chunk} -> [Chunk | read(Body)];
+        eof -> []
+    end.
+```
+
+- `host_read/3` answers `{ok, Elements}` (a binary for a `stream<u8>`, else a
+  list), then `eof`. `host_future_await/2` waits for a future's value.
+  `host_close/1` drops your end before that.
+- A guest moves only while a call runs its instance. Each end holds one chunk
+  (64 KiB of a `stream<u8>`, 1024 other elements or one string), so a guest
+  writes no faster than you read, and `stream_limit` does not apply.
+- `{error, async_deadlock}` means the guest can write nothing until you do
+  something else first, such as reading another of its streams.
+- `{error, timeout}` leaves the instance usable when the guest was waiting.
+  A guest still computing, or blocked in a WASI 0.2 call, is interrupted and
+  the instance cannot be entered again.
+- While an end of yours holds a chunk, a call into the instance that waits
+  for you is ended by its `timeout`, not by an `async_deadlock` trap: give
+  such calls one.
+- `start_async/4` itself fails with an `async_deadlock` trap when the export
+  cannot reach its result, and the instance is spent.
+- It needs a library with this project's patches (`features/0`,
+  `component_live_streams`).
+
+### Run what is left, or hand it to a sink
+
+`wasmtime_component:pump/2` runs the tasks an instance still has, and a sink
+takes what the guest writes as it comes, for a destination such as a file or
+another process:
+
+```erlang
+{ok, Body} = wasmtime_component:start_async(I, ~"make-stream", Sig, [1, 100, 65536]),
+ok = wasmtime_async:host_sink(Body, fun
+    (eof) -> file:close(File);
+    (Chunk) -> file:write(File, Chunk)
+end),
+{finished, 0} = wasmtime_component:pump(I, 5000).
+```
+
+- `pump/2` answers `{finished, 0}` when no task is left (what a task wrote
+  last may still wait for you to read it), `{idle, N}` when nothing more
+  happens until you act, `N` being the ends the guest waits on you for (0
+  when its tasks wait for something nobody will give them), `{timeout, N}`, or
+  an error when the guest traps or had to be interrupted.
+- `host_sink/2,3` calls your fun with at most `Max` elements at a time, then
+  with `eof`. It answers `ok`, or `closed` to drop the end.
+- Sinks run in the process that set them, inside `pump/2` and `host_read/3` on
+  that instance, and get `eof` from `wasmtime_component:destroy/1,2`.
 
 ## Notes
 

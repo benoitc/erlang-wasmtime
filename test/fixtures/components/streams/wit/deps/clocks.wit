@@ -1,0 +1,12 @@
+// The part of WASI 0.3's clocks the fixture uses.
+package wasi:clocks@0.3.0;
+
+interface types {
+    type duration = u64;
+}
+
+interface monotonic-clock {
+    use types.{duration};
+
+    wait-for: async func(how-long: duration);
+}

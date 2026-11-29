@@ -217,7 +217,7 @@ host_import_stream_refused(_) ->
     Mod = compile(
         ~"""
     (component
-      (type $s (stream u8))
+      (type $s (stream (tuple u32 u32)))
       (import "take" (func $take (param "s" $s)))
       (core func $take-core (canon lower (func $take)))
       (core module $m (import "" "take" (func (param i32))))

@@ -46,11 +46,12 @@ init_per_suite(Config0) ->
         {skip, _} = Skip ->
             Skip;
         Config ->
+            %% the test guest imports host functions with streams
             case wasmtime:features() of
-                #{component_streams := true} ->
+                #{component_host_streams := true} ->
                     [{module, compile(Config)} | Config];
-                #{component_streams := false} ->
-                    {skip, "this library cannot move streams"}
+                #{component_host_streams := false} ->
+                    {skip, "the test guest needs a library that gives host functions streams"}
             end
     end.
 
@@ -66,7 +67,15 @@ compile(Config) ->
 
 instance(Config) -> instance(Config, #{}).
 instance(Config, Opts) ->
-    {ok, Inst} = wasmtime:instantiate(?config(module, Config), Opts#{wasi => #{}}),
+    %% the guest declares imports these cases do not use
+    Unused = fun(_, _) -> {error, unused} end,
+    Imports = maps:from_list([
+        {{~"host", Name}, Unused}
+     || Name <- [~"feed", ~"words", ~"answer", ~"sync-feed", ~"take", ~"check"]
+    ]),
+    {ok, Inst} = wasmtime:instantiate(?config(module, Config), Opts#{
+        wasi => #{}, imports => Imports
+    }),
     Inst.
 
 call(Inst, Name, Args) -> call(Inst, Name, Args, #{}).

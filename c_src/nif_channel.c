@@ -1,7 +1,7 @@
 /*
- * nif_channel.c: The host's ends of a component's result streams and
- * futures, read while the guest writes them, and the requests on them,
- * running the guest's pending tasks among them. All of
+ * nif_channel.c: The host's ends of a component's streams and futures, read
+ * or written while the guest runs, and the requests on them, running the
+ * guest's pending tasks among them. All of
  * it runs on the instance thread, which owns the table of ends.
  * docs/design.md, "Components".
  */
@@ -12,7 +12,9 @@
 #if NIF_HAVE_ASYNC_API
 
 static void end_remove(instance_t *inst, uint32_t i) {
+  /* deleting a writer finishes it: the guest reads what was written */
   wasmtime_component_channel_delete(inst->wasm.ends[i].channel);
+  if (inst->wasm.ends[i].writer) wasmtime_component_valtype_delete(&inst->wasm.ends[i].payload);
   inst->wasm.ends[i] = inst->wasm.ends[--inst->wasm.nends];
 }
 
@@ -30,18 +32,24 @@ wasmtime_component_channels_t *instance_channels(instance_t *inst) {
   return inst->wasm.channels;
 }
 
-/* {wasmtime_end, Id, stream | future}: the end now belongs to the table. Ids
- * are never reused, so a stale one names nothing. */
-ERL_NIF_TERM end_add(instance_t *inst, ErlNifEnv *out, wasmtime_component_channel_t *channel,
-                     int is_future) {
+static end_t *end_slot(instance_t *inst, wasmtime_component_channel_t *channel, int is_future) {
   if (inst->wasm.nends == inst->wasm.capends) {
     inst->wasm.capends = inst->wasm.capends ? inst->wasm.capends * 2 : 4;
     inst->wasm.ends = enif_realloc(inst->wasm.ends, inst->wasm.capends * sizeof *inst->wasm.ends);
   }
   end_t *end = &inst->wasm.ends[inst->wasm.nends++];
-  end->id = ++inst->wasm.last_end;
+  memset(end, 0, sizeof *end);
   end->channel = channel;
   end->is_future = is_future;
+  return end;
+}
+
+/* {wasmtime_end, Id, stream | future}: the end now belongs to the table. Ids
+ * are never reused, so a stale one names nothing. */
+ERL_NIF_TERM end_add(instance_t *inst, ErlNifEnv *out, wasmtime_component_channel_t *channel,
+                     int is_future) {
+  end_t *end = end_slot(inst, channel, is_future);
+  end->id = ++inst->wasm.last_end;
   return enif_make_tuple3(out, mk_atom(out, "wasmtime_end"), enif_make_uint64(out, end->id),
                           mk_atom(out, is_future ? "future" : "stream"));
 }
@@ -61,6 +69,89 @@ static ERL_NIF_TERM answer(ErlNifEnv *out, const char *what) {
   return enif_make_tuple2(out, atom_ok, mk_atom(out, what));
 }
 
+/* Converts what the host writes into a stream or future of `payload`. NULL,
+ * or why not. */
+static const char *written(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM data, int is_future,
+                           const wasmtime_component_valtype_t *payload,
+                           wasmtime_component_val_t *v) {
+  wasmtime_component_valtype_t ty;
+  memset(&ty, 0, sizeof ty);
+  ty.kind = is_future ? WASMTIME_COMPONENT_VALTYPE_FUTURE : WASMTIME_COMPONENT_VALTYPE_STREAM;
+  return term_to_cstream(env, inst, data, &ty, payload, v);
+}
+
+/* The channel for a stream or future a host function returns. `value` is
+ * {wasmtime_writer, Id, none | {data, Data}, Closed}, from
+ * wasmtime_async:host_stream/1, whose writer stays in the table under the id
+ * the caller chose unless it is closed; or the whole content. *out is the
+ * handle the library takes. NULL, or why not. */
+const char *give_writer(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM value,
+                        const wasmtime_component_valtype_t *ty,
+                        wasmtime_component_channel_t **out) {
+  wasmtime_component_valtype_t payload;
+  if (cstream_type(ty, &payload) <= 0) return NOT_CROSSING;
+  int is_future = ty->kind == WASMTIME_COMPONENT_VALTYPE_FUTURE;
+  ERL_NIF_TERM data = value;
+  int has_data = 1, closed = 1;
+  ErlNifUInt64 id = 0;
+  const ERL_NIF_TERM *t, *d;
+  int arity, darity;
+  if (enif_get_tuple(env, value, &arity, &t) && arity == 4 &&
+      enif_is_identical(t[0], mk_atom(env, "wasmtime_writer")) && enif_get_uint64(env, t[1], &id)) {
+    has_data = enif_get_tuple(env, t[2], &darity, &d) && darity == 2;
+    if (has_data) data = d[1];
+    closed = enif_is_identical(t[3], atom_true);
+  }
+  wasmtime_component_channel_t *channel =
+      wasmtime_component_channels_writer(instance_channels(inst));
+  const char *why = NULL;
+  if (has_data) {
+    wasmtime_component_val_t v;
+    why = written(inst, env, data, is_future, &payload, &v);
+    if (!why) wasmtime_component_channel_put(channel, is_future, &v);
+    wasmtime_component_val_delete(&v);
+  }
+  if (why) {
+    wasmtime_component_channel_delete(channel);
+    wasmtime_component_valtype_delete(&payload);
+    return why;
+  }
+  if (closed) {
+    wasmtime_component_channel_finish(channel);
+    wasmtime_component_valtype_delete(&payload);
+  } else {
+    end_t *end = end_slot(inst, wasmtime_component_channel_share(channel), is_future);
+    end->id = id;
+    end->writer = 1;
+    end->payload = payload;
+  }
+  *out = channel;
+  return NULL;
+}
+
+/* {write, Id, Data}: buffer Data for the guest, without running it.
+ * {ok, written | full | dropped | unknown_end}. */
+static ERL_NIF_TERM write_end(instance_t *inst, ErlNifEnv *env, const ERL_NIF_TERM *args,
+                              ErlNifEnv *out) {
+  uint32_t at;
+  if (!end_find(inst, env, args[0], &at) || !inst->wasm.ends[at].writer)
+    return answer(out, "unknown_end");
+  end_t *end = &inst->wasm.ends[at];
+  wasmtime_component_val_t v;
+  const char *why = written(inst, env, args[1], end->is_future, &end->payload, &v);
+  if (why) {
+    wasmtime_component_val_delete(&v);
+    return mk_error_s(out, "link", "argument_type", why);
+  }
+  uint8_t put = wasmtime_component_channel_put(end->channel, end->is_future, &v);
+  wasmtime_component_val_delete(&v);
+  if (put == WASMTIME_CHANNEL_PUT_DROPPED) {
+    end_remove(inst, at);
+    return answer(out, "dropped");
+  }
+  return answer(out, put == WASMTIME_CHANNEL_PUT_FULL ? "full" : "written");
+}
+
 /* {take, Id, Max}: what the end holds, without running the guest.
  * {ok, {data, Value} | eof | empty | unknown_end}. */
 static ERL_NIF_TERM take_end(instance_t *inst, ErlNifEnv *env, const ERL_NIF_TERM *args,
@@ -69,7 +160,8 @@ static ERL_NIF_TERM take_end(instance_t *inst, ErlNifEnv *env, const ERL_NIF_TER
   uint32_t at;
   if (!enif_get_uint64(env, args[1], &max) || max == 0)
     return mk_error_s(out, "link", "badarg", "a read takes a positive count");
-  if (!end_find(inst, env, args[0], &at)) return answer(out, "unknown_end");
+  if (!end_find(inst, env, args[0], &at) || inst->wasm.ends[at].writer)
+    return answer(out, "unknown_end");
   end_t *end = &inst->wasm.ends[at];
   wasmtime_component_val_t v;
   memset(&v, 0, sizeof v);
@@ -147,13 +239,15 @@ done:
   return result;
 }
 
-/* The requests on the ends: {take, ...}, {wait, ...} and {close, Id}. 0 for
- * any other request name. */
+/* The requests on the ends: {take, ...}, {write, ...}, {wait, ...} and
+ * {close, Id}. 0 for any other request name. */
 ERL_NIF_TERM end_request(instance_t *inst, req_t *req, const ERL_NIF_TERM *name, int arity,
                          ErlNifEnv *out) {
   ErlNifEnv *env = req->env;
   if (arity == 3 && enif_is_identical(name[0], mk_atom(env, "take")))
     return take_end(inst, env, name + 1, out);
+  if (arity == 3 && enif_is_identical(name[0], mk_atom(env, "write")))
+    return write_end(inst, env, name + 1, out);
   if (arity == 3 && enif_is_identical(name[0], mk_atom(env, "wait")))
     return wait_ends(inst, req, name + 1, out);
   if (arity == 2 && enif_is_identical(name[0], mk_atom(env, "close"))) {

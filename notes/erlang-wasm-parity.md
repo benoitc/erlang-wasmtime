@@ -25,7 +25,7 @@ function neither lists. Update both together.
 | `wasm_component`: `decode`, `prepare`, `instantiate`, `call`, `call_async`, `destroy`, `exports`, `drop_resource`, `import_fun` | `wasmtime_component` | done |
 | `wasm_component`: `start_async`, `pump` | `wasmtime_component` | done; `pump` counts the ends waited on, not the tasks |
 | `wasm_async`: `host_read`, `host_future_await`, `host_sink`, `host_close` | `wasmtime_async` | done; ends are opaque terms of their instance |
-| `wasm_async`: `host_stream`, `host_future`, `host_write`, `host_future_resolve` | `wasmtime_async` | phase 6 |
+| `wasm_async`: `host_stream`, `host_future`, `host_write`, `host_future_resolve` | `wasmtime_async` | done, inside host functions |
 | `wasm_component`: `snapshot`, `restore`, `acquire`, `release` | none | refused: no component snapshots |
 | `wasi`: `run`, `imports` | `wasmtime_wasi` | done; `imports` carries the configuration, not functions |
 | `wasi_preview1`: `exit_code`, `imports/1` | `wasmtime_wasi_preview1` | done |
@@ -86,7 +86,7 @@ runs the same failing calls on both runtimes.
 | `memory_size/1`, `validate/1`, `func_type_of/2` | done |
 | start section bounded by `timeout` | done |
 | linking non-function externs across instances | refused |
-| streams and futures | whole values, reading results and sinks done; writing as the guest reads, phase 6; compound elements and `error-context` refused |
+| streams and futures | done: whole values, reading results, sinks, host functions; compound elements, `error-context` and written arguments refused |
 | unversioned WASI imports | phase 7 |
 | WASI 0.3 cooperative threads, NaN payloads, `wasi_unstable` | phase 7, spikes |
 

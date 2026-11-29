@@ -215,7 +215,8 @@ components.md). See building.md, "Runtime-only builds".
     wasi_http_serve := boolean(),
     wasi_http_transport := boolean(),
     component_streams := boolean(),
-    component_live_streams := boolean()
+    component_live_streams := boolean(),
+    component_host_streams := boolean()
 }.
 
 -doc """
@@ -1546,8 +1547,13 @@ run_host(Imports, {_, <<"[resource-drop]", _/binary>>} = Key, _Inst, [Handle]) w
 ->
     ok = wasmtime_component:host_drop(Handle),
     {ok, undefined};
-run_host(Imports, Key, #instance{kind = Kind} = Inst, Args) ->
-    _ = Kind =:= component andalso wasmtime_component:host_limit(Inst#instance.resource_limit),
+run_host(Imports, Key, #instance{kind = component} = Inst, Args0) ->
+    _ = wasmtime_component:host_limit(Inst#instance.resource_limit),
+    wasmtime_async:host_call(Inst, Args0, fun(Args) -> run_fun(Imports, Key, Inst, Args) end);
+run_host(Imports, Key, Inst, Args) ->
+    run_fun(Imports, Key, Inst, Args).
+
+run_fun(Imports, Key, #instance{kind = Kind} = Inst, Args) ->
     try apply_host(maps:get(Key, Imports), Kind, #{instance => Inst}, Args) of
         {typed, Value} ->
             {ok, Value};

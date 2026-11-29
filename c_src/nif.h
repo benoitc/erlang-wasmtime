@@ -143,6 +143,34 @@ __attribute__((weak)) wasmtime_error_t *wasmtime_component_channels_wait_blockin
 __attribute__((weak)) uint8_t
 wasmtime_component_channel_take(const wasmtime_component_channel_t *channel, bool is_future,
                                 size_t max, wasmtime_component_val_t *out);
+/* A guest's stream or future handed to a host function, and the functions of
+ * host functions that take or return one. */
+typedef struct wasmtime_component_end_t wasmtime_component_end_t;
+#ifndef WASMTIME_CHANNEL_PUT_DONE
+#define WASMTIME_CHANNEL_PUT_DONE 0
+#define WASMTIME_CHANNEL_PUT_FULL 1
+#define WASMTIME_CHANNEL_PUT_DROPPED 2
+#endif
+typedef wasmtime_error_t *(*nif_streams_callback_t)(
+    void *data, wasmtime_context_t *context, const wasmtime_component_func_type_t *type,
+    wasmtime_component_val_t *args, size_t nargs, wasmtime_component_val_t *results,
+    size_t nresults, wasmtime_component_end_t **ends, wasmtime_component_channel_t **result_writer);
+__attribute__((weak)) wasmtime_error_t *wasmtime_component_linker_instance_add_func_streams(
+    wasmtime_component_linker_instance_t *linker_instance, const char *name, size_t name_len,
+    bool is_async, nif_streams_callback_t callback, void *data, void (*finalizer)(void *));
+__attribute__((weak)) void wasmtime_component_end_delete(wasmtime_component_end_t *end);
+__attribute__((weak)) wasmtime_error_t *wasmtime_component_channel_from_end(
+    wasmtime_context_t *context, const wasmtime_component_channels_t *channels,
+    wasmtime_component_end_t *end, wasmtime_component_channel_t **channel_out);
+__attribute__((weak)) wasmtime_component_channel_t *
+wasmtime_component_channels_writer(const wasmtime_component_channels_t *channels);
+__attribute__((weak)) wasmtime_component_channel_t *
+wasmtime_component_channel_share(const wasmtime_component_channel_t *channel);
+__attribute__((weak)) void
+wasmtime_component_channel_finish(const wasmtime_component_channel_t *channel);
+__attribute__((weak)) uint8_t
+wasmtime_component_channel_put(const wasmtime_component_channel_t *channel, bool is_future,
+                               const wasmtime_component_val_t *value);
 __attribute__((weak)) wasmtime_error_t *
 wasmtime_component_resource_any_drop_blocking(wasmtime_context_t *context,
                                               const wasmtime_component_resource_any_t *resource,
@@ -179,11 +207,17 @@ extern ERL_NIF_TERM atom_ok, atom_error, atom_true, atom_false, atom_compiler, a
     atom_stdin, atom_output_limit, atom_clocks, atom_monotonic, atom_all, atom_detail, atom_name,
     atom_reason, atom_wasi_exit, atom_module, atom_fuel, atom_caller;
 
-/* The host's end of a result stream or future (nif_channel.c). */
+/* The host's end of a stream or future (nif_channel.c): one it reads, or one
+ * it writes, which also keeps the payload's type to convert what is
+ * written. */
 typedef struct end {
   uint64_t id;
   struct wasmtime_component_channel_t *channel;
   int is_future;
+  int writer;
+#ifdef WASMTIME_FEATURE_COMPONENT_MODEL
+  wasmtime_component_valtype_t payload; /* a writer's, owned */
+#endif
 } end_t;
 
 /* -------------------------------------------------------------- types -- */
@@ -488,6 +522,8 @@ ERL_NIF_TERM end_add(instance_t *inst, ErlNifEnv *out, wasmtime_component_channe
                      int is_future);
 ERL_NIF_TERM end_request(instance_t *inst, req_t *req, const ERL_NIF_TERM *name, int arity,
                          ErlNifEnv *out);
+const char *give_writer(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM value,
+                        const wasmtime_component_valtype_t *ty, wasmtime_component_channel_t **out);
 void ends_free(instance_t *inst);
 #endif
 void note_cancel(instance_t *inst, const wasmtime_error_t *e);
@@ -522,6 +558,7 @@ int wasi3_available(void);
 int serve_available(void);
 int streams_available(void);
 int channels_available(void);
+int host_streams_available(void);
 int transport_available(void);
 int set_transport(instance_t *inst, const ErlNifPid *target);
 void transport_target(instance_t *inst, const ErlNifPid *target);

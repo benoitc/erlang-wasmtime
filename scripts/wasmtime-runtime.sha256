@@ -2,10 +2,10 @@
 # and published under this repository's releases (tag wasmtime-runtime-<version>).
 # One line per platform: <sha256>  wasmtime-runtime-<version>-<arch>-<os>.tar.xz
 # A platform without a line here builds the library from source.
-7b00cdf78ed884466b824ec6c69f133219aa07cf392f887d0871e4df1f20885b  wasmtime-runtime-v51.0.0-aarch64-linux.tar.xz
-0229aefc2b29fd1ee942a309b97df7616aa3ef6725460270cd11d4c74afb6d48  wasmtime-runtime-v51.0.0-aarch64-macos.tar.xz
-132a25b34b579a6dfc3507869a2585375e75a092105ee7d236ffff2c673e1380  wasmtime-runtime-v51.0.0-aarch64-musl.tar.xz
-a8ab27c232a9a34dfe00a729d3d7cd7c2aab8fde28bd68c8c089b8b2508cdb2a  wasmtime-runtime-v51.0.0-x86_64-freebsd.tar.xz
-c2803382efef45cd55556dc8c593b601c23dd92d4a95f4e76c3ca51364020ad9  wasmtime-runtime-v51.0.0-x86_64-linux.tar.xz
-182b9ebd9167ccacbac4877b9d26feec9cad17c97378b3e4fa2f8508478cc1aa  wasmtime-runtime-v51.0.0-x86_64-macos.tar.xz
-d708e7e9a50189a07d97fde75e415af9c876b93cf3c6a5d2d064fdba8552b856  wasmtime-runtime-v51.0.0-x86_64-musl.tar.xz
+17f31c49d0ef6104b84b802e0b70464a7fcd2ba543531e6b352aaf41dbca591d  wasmtime-runtime-v51.0.0-aarch64-linux.tar.xz
+4da0ecf94f3cd98127e9720fa4e3575333b1062c8ed7196af3670a165e0002e8  wasmtime-runtime-v51.0.0-aarch64-macos.tar.xz
+7074c252531d408b229ea09208f2f93a7f1be360d1b24ee1ce8d3298d1845b16  wasmtime-runtime-v51.0.0-aarch64-musl.tar.xz
+b1b8025a43bf6ddcb85f5f6358d67a6e9eebaeb89146894892ed8612f5ecf46d  wasmtime-runtime-v51.0.0-x86_64-freebsd.tar.xz
+b77bb43a8072b1bfab70b2d567635361d0ca535a983f9486b0384dd88435698a  wasmtime-runtime-v51.0.0-x86_64-linux.tar.xz
+6b02e5eb8601ba57e7c278e52aa4312039dd81f411f94d1e7821fbda6d8cdcf0  wasmtime-runtime-v51.0.0-x86_64-macos.tar.xz
+9b18dd6c51e66c350c898153fe344d0409346f008ababe312531dc9c9888807b  wasmtime-runtime-v51.0.0-x86_64-musl.tar.xz

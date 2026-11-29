@@ -49,6 +49,9 @@ upstream made it unnecessary.
   Wasmtime an event loop run that returns, leaving the store usable, when only
   the embedder can make it progress. A wait says whether any task is left.
 
+- `0010-c-api-component-host-streams.patch`: host functions with stream or
+  future parameters and results, and channels the embedder writes.
+
 Wasmtime 51 continues the reset scan past a full result buffer itself, which
 a second patch did for 48.
 

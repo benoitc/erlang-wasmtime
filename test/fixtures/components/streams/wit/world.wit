@@ -3,6 +3,16 @@ package local:streams;
 world streams {
     import wasi:clocks/monotonic-clock@0.3.0;
 
+    /// Functions that take or return streams and futures.
+    import host: interface {
+        feed: async func() -> stream<u8>;
+        words: async func() -> stream<string>;
+        answer: async func() -> future<u32>;
+        sync-feed: func() -> stream<u8>;
+        take: async func(s: stream<u8>) -> u32;
+        check: async func(f: future<u32>) -> u32;
+    }
+
     export run: interface {
         make-stream: async func(byte: u8, chunks: u32, size: u32) -> stream<u8>;
         sum-stream: async func(s: stream<u8>) -> u32;
@@ -28,6 +38,15 @@ world streams {
         trap-stream: async func() -> stream<u8>;
         slow-stream: async func(ms: u32) -> stream<u8>;
         spin-stream: async func() -> stream<u8>;
+        sum-feed: async func() -> u32;
+        sum-sync-feed: async func() -> u32;
+        relay-feed: async func() -> stream<u8>;
+        join-words: async func() -> string;
+        ask: async func() -> u32;
+        relay-answer: async func() -> future<u32>;
+        drop-feed: async func();
+        give: async func(chunks: u32, size: u32) -> u32;
+        give-future: async func(x: u32) -> u32;
         written: async func() -> u32;
     }
 }

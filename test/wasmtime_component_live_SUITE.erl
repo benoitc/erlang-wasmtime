@@ -23,7 +23,14 @@
     pump_that_stops/1,
     sinks/1,
     sink_that_closes/1,
-    sinks_served_by_a_read/1
+    sinks_served_by_a_read/1,
+    host_returns_whole_values/1,
+    host_writes_as_the_guest_reads/1,
+    host_future_resolved_later/1,
+    host_writer_the_guest_drops/1,
+    host_is_given_a_stream/1,
+    host_function_cannot_wait/1,
+    host_results_refused/1
 ]).
 
 -define(SIG, {[], none}).
@@ -47,7 +54,14 @@ all() ->
         pump_that_stops,
         sinks,
         sink_that_closes,
-        sinks_served_by_a_read
+        sinks_served_by_a_read,
+        host_returns_whole_values,
+        host_writes_as_the_guest_reads,
+        host_future_resolved_later,
+        host_writer_the_guest_drops,
+        host_is_given_a_stream,
+        host_function_cannot_wait,
+        host_results_refused
     ].
 
 init_per_suite(Config0) ->
@@ -55,11 +69,12 @@ init_per_suite(Config0) ->
         {skip, _} = Skip ->
             Skip;
         Config ->
+            %% the test guest imports host functions with streams
             case wasmtime:features() of
-                #{component_live_streams := true} ->
+                #{component_host_streams := true} ->
                     [{module, compile(Config)} | Config];
-                #{component_live_streams := false} ->
-                    {skip, "this library cannot keep a stream open"}
+                #{component_host_streams := false} ->
+                    {skip, "the test guest needs a library that gives host functions streams"}
             end
     end.
 
@@ -73,8 +88,18 @@ compile(Config) ->
     {ok, Mod} = wasmtime:compile(Bin),
     Mod.
 
-instance(Config) ->
-    {ok, Inst} = wasmtime:instantiate(?config(module, Config), #{wasi => #{}}),
+instance(Config) -> instance(Config, #{}).
+
+%% Funs for the guest's `host` imports; the others answer with nothing.
+instance(Config, Funs) ->
+    Unused = fun(_, _) -> {error, unused} end,
+    Imports = maps:from_list([
+        {{~"host", Name}, maps:get(Name, Funs, Unused)}
+     || Name <- [~"feed", ~"words", ~"answer", ~"sync-feed", ~"take", ~"check"]
+    ]),
+    {ok, Inst} = wasmtime:instantiate(?config(module, Config), #{
+        wasi => #{}, imports => Imports
+    }),
     Inst.
 
 start(Inst, Name, Args) ->
@@ -344,4 +369,211 @@ sinks_served_by_a_read(Config) ->
     <<1, 2, 3>> = read_all(Read, 10),
     {eof, Chunks} = sunk(sunk),
     <<7, 7, 8, 8, 9, 9>> = iolist_to_binary(Chunks),
+    ok.
+
+%% A host function answering with the value Make() gives.
+returns(Make) -> fun(_Inst, []) -> {ok, [Make()]} end.
+
+host_returns_whole_values(Config) ->
+    Inst = instance(Config, #{
+        ~"feed" => returns(fun() -> <<1, 2, 3, 4, 10>> end),
+        ~"sync-feed" => returns(fun() -> <<5, 5>> end),
+        ~"words" => returns(fun() -> [~"a", ~"b"] end),
+        ~"answer" => returns(fun() -> 42 end)
+    }),
+    {ok, 20} = call(Inst, ~"sum-feed", []),
+    {ok, 10} = call(Inst, ~"sum-sync-feed", []),
+    {ok, ~"ab"} = call(Inst, ~"join-words", []),
+    {ok, 42} = call(Inst, ~"ask", []),
+    {ok, 42} = call(Inst, ~"relay-answer", []),
+    {ok, <<1, 2, 3, 4, 10>>} = call(Inst, ~"relay-feed", []),
+    Empty = instance(Config, #{~"feed" => returns(fun() -> <<>> end)}),
+    {ok, 0} = call(Empty, ~"sum-feed", []),
+    %% a writer finished before the function returns is a whole value too
+    Written = instance(Config, #{
+        ~"feed" => returns(fun() ->
+            {Guest, Writer} = wasmtime_async:host_stream(u8),
+            ok = wasmtime_async:host_write(Writer, <<1, 2>>, 0),
+            ok = wasmtime_async:host_write(Writer, <<3>>, 0),
+            ok = wasmtime_async:host_close(Writer),
+            {error, unknown_end} = wasmtime_async:host_write(Writer, <<4>>, 0),
+            Guest
+        end),
+        ~"answer" => returns(fun() ->
+            {Guest, Writer} = wasmtime_async:host_future(u32),
+            ok = wasmtime_async:host_future_resolve(Writer, 7),
+            Guest
+        end)
+    }),
+    {ok, 6} = call(Written, ~"sum-feed", []),
+    {ok, 7} = call(Written, ~"ask", []),
+    ok.
+
+%% A function that returns a writer it keeps, sending it to the test.
+keeps(Kind) ->
+    Test = self(),
+    returns(fun() ->
+        {Guest, Writer} =
+            case Kind of
+                stream -> wasmtime_async:host_stream(u8);
+                future -> wasmtime_async:host_future(u32)
+            end,
+        Test ! {writer, Writer},
+        Guest
+    end).
+
+writer() ->
+    receive
+        {writer, Writer} -> Writer
+    after 0 -> ct:fail(no_writer)
+    end.
+
+host_writes_as_the_guest_reads(Config) ->
+    Inst = instance(Config, #{~"feed" => keeps(stream)}),
+    {ok, Echo} = start(Inst, ~"relay-feed", []),
+    Writer = writer(),
+    ok = wasmtime_async:host_write(Writer, ~"one", 5000),
+    {ok, ~"one"} = wasmtime_async:host_read(Echo, 100, 5000),
+    %% nothing to read until more is written
+    {error, async_deadlock} = wasmtime_async:host_read(Echo, 100, 5000),
+    ok = wasmtime_async:host_write(Writer, ~"two", 5000),
+    ok = wasmtime_async:host_write(Writer, <<>>, 5000),
+    {ok, ~"two"} = wasmtime_async:host_read(Echo, 100, 5000),
+    %% the guest holds one chunk and the host's end another: a third write
+    %% waits for a reader
+    ok = wasmtime_async:host_write(Writer, ~"a", 5000),
+    {error, #{class := link, kind := argument_type}} =
+        wasmtime_async:host_write(Writer, [1], 5000),
+    ok = wasmtime_async:host_close(Writer),
+    {error, unknown_end} = wasmtime_async:host_write(Writer, ~"b", 5000),
+    {error, unknown_end} = wasmtime_async:host_read(Writer, 1, 5000),
+    <<"a">> = read_all(Echo, 100),
+    %% a sink pumps what is written
+    {ok, Sunk} = start(Inst, ~"relay-feed", []),
+    Second = writer(),
+    ok = wasmtime_async:host_sink(Sunk, sink_to(self(), echo)),
+    ok = wasmtime_async:host_write(Second, ~"sunk", 5000),
+    {idle, _} = pump(Inst, 5000),
+    ok = wasmtime_async:host_close(Second),
+    {finished, 0} = pump(Inst, 5000),
+    {eof, [~"sunk"]} = sunk(echo),
+    ok.
+
+host_future_resolved_later(Config) ->
+    Inst = instance(Config, #{~"answer" => keeps(future)}),
+    {ok, Answer} = start(Inst, ~"relay-answer", []),
+    Writer = writer(),
+    {error, async_deadlock} = wasmtime_async:host_future_await(Answer, 5000),
+    {idle, 1} = pump(Inst, 5000),
+    ok = wasmtime_async:host_future_resolve(Writer, 9),
+    {error, unknown_end} = wasmtime_async:host_future_resolve(Writer, 10),
+    {ok, 9} = wasmtime_async:host_future_await(Answer, 5000),
+    %% a future closed without a value traps the guest that reads it
+    Broken = instance(Config, #{~"answer" => keeps(future)}),
+    {ok, Never} = start(Broken, ~"relay-answer", []),
+    ok = wasmtime_async:host_close(writer()),
+    {error, #{class := trap, kind := dropped_future}} =
+        wasmtime_async:host_future_await(Never, 5000),
+    ok.
+
+host_writer_the_guest_drops(Config) ->
+    Inst = instance(Config, #{~"feed" => keeps(stream)}),
+    {ok, undefined} = call(Inst, ~"drop-feed", []),
+    Writer = writer(),
+    {error, dropped} = wasmtime_async:host_write(Writer, ~"late", 5000),
+    {error, unknown_end} = wasmtime_async:host_write(Writer, ~"later", 5000),
+    %% a reader the guest passes back to the host learns it at the next write
+    {ok, Echo} = start(Inst, ~"relay-feed", []),
+    Passed = writer(),
+    ok = wasmtime_async:host_close(Echo),
+    ok = wasmtime_async:host_write(Passed, ~"unread", 5000),
+    {finished, 0} = pump(Inst, 5000),
+    {error, dropped} = wasmtime_async:host_write(Passed, ~"late", 5000),
+    ok.
+
+%% The host is given the guest's stream and hands it to a sink, which moves
+%% once the function has returned.
+host_is_given_a_stream(Config) ->
+    Test = self(),
+    Take = fun(_Inst, [Stream]) ->
+        ok = wasmtime_async:host_sink(Stream, sink_to(Test, taken)),
+        {ok, [7]}
+    end,
+    Check = fun(_Inst, [Future]) ->
+        ok = wasmtime_async:host_sink(Future, sink_to(Test, checked)),
+        {ok, [1]}
+    end,
+    Inst = instance(Config, #{~"take" => Take, ~"check" => Check}),
+    {ok, 7} = call(Inst, ~"give", [3, 2]),
+    {open, []} = sunk(taken),
+    {finished, 0} = pump(Inst, 5000),
+    {eof, Chunks} = sunk(taken),
+    <<1, 1, 2, 2, 3, 3>> = iolist_to_binary(Chunks),
+    {ok, 1} = call(Inst, ~"give-future", [5]),
+    {finished, 0} = pump(Inst, 5000),
+    {eof, [[5]]} = sunk(checked),
+    %% or keeps the end and reads it between calls
+    Keep = fun(_Inst, [Stream]) ->
+        Test ! {writer, Stream},
+        {ok, [0]}
+    end,
+    Reader = instance(Config, #{~"take" => Keep}),
+    {ok, 0} = call(Reader, ~"give", [2, 1]),
+    <<1, 2>> = read_all(writer(), 10),
+    %% or closes it, which waits until the guest runs again
+    Close = fun(_Inst, [Stream]) ->
+        ok = wasmtime_async:host_close(Stream),
+        {ok, [0]}
+    end,
+    Closer = instance(Config, #{~"take" => Close}),
+    {ok, 0} = call(Closer, ~"give", [100, 1]),
+    {finished, 0} = pump(Closer, 5000),
+    {ok, Written} = call(Closer, ~"written", []),
+    true = Written < 100,
+    ok.
+
+host_function_cannot_wait(Config) ->
+    Test = self(),
+    Take = fun(#{instance := Inst}, [Stream]) ->
+        Test !
+            {inside, [
+                wasmtime_async:host_read(Stream, 1, 5000),
+                wasmtime_component:pump(Inst, 5000)
+            ]},
+        {ok, [0]}
+    end,
+    Inst = instance(Config, #{~"take" => Take}),
+    {ok, 0} = call(Inst, ~"give", [1, 1]),
+    receive
+        {inside, Got} -> [{error, reentrant}, {error, reentrant}] = Got
+    after 0 -> ct:fail(not_called)
+    end,
+    ?assertError(not_in_a_host_function, wasmtime_async:host_stream(u8)),
+    ok.
+
+host_results_refused(Config) ->
+    Bad = [
+        returns(fun() -> [1, 2] end),
+        returns(fun() ->
+            {Guest, Writer} = wasmtime_async:host_stream(u8),
+            ok = wasmtime_async:host_write(Writer, ~"a", 0),
+            ok = wasmtime_async:host_write(Writer, [1], 0),
+            Guest
+        end)
+    ],
+    [
+        begin
+            Inst = instance(Config, #{~"feed" => Fun}),
+            {error, #{class := trap, kind := host_error}} = call(Inst, ~"sum-feed", [])
+        end
+     || Fun <- Bad
+    ],
+    Raising = instance(Config, #{
+        ~"feed" => fun(_, []) ->
+            _ = wasmtime_async:host_stream(u8),
+            error(boom)
+        end
+    }),
+    {error, #{class := trap, kind := host_error}} = call(Raising, ~"sum-feed", []),
+    ?assertError(not_in_a_host_function, wasmtime_async:host_stream(u8)),
     ok.

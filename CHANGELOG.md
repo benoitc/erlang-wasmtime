@@ -6,6 +6,8 @@
   written, with `start_async` and `wasmtime_async`, as on erlang_wasm. A slow
   reader holds the component back. `pump` runs what the component has left to
   do, and a sink takes a stream as it is written.
+- Host functions can take and return streams and futures, and write one while
+  the component reads it.
 - Components can take and return streams and futures: you pass and get their
   whole content, up to `stream_limit` bytes for results (8 MiB by default).
 - `wasmtime_adapter_conformance` checks that a worker adapter behaves as the

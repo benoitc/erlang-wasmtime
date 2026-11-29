@@ -301,7 +301,7 @@ Rules for `nif_cvalues.c`, which a change must keep:
   (`cstream_type`) goes through
   `wasmtime_component_func_call_streams_blocking`, which reads the end in
   Wasmtime and hands back its content. Its payload converts without a type.
-  Nested ones, and host imports, stay refused.
+  Nested ones stay refused, and so do compound payloads.
 - A result end is the guest's to fill. The patched call stops at
   `stream_limit` (8 MiB by default; a byte counts 1, any other element 32,
   what it costs as a host value), reading strings one at a time
@@ -327,6 +327,14 @@ Streams read while the guest writes them (`nif_channel.c`):
 - Sinks are Erlang funs kept by the calling process (`wasmtime_async`): the
   loop waits for an end to hold something, takes it without running the guest
   and calls the sink, so no host code runs on the instance thread.
+- A host import with a stream or future of its own is linked with the
+  library's streams callback: its arguments arrive as ends the NIF turns into
+  channels, and a stream or future result is a channel the library reads. The
+  guest waits for the function, so the function asks the instance for nothing
+  (`wasmtime_async` answers `reentrant`): what it writes is kept in its
+  process until it returns, and crosses with the reply.
+- A writer's id is chosen by the host, from 2^62 up, so a writer made inside
+  the function is named before the instance knows it.
 - A start dropped before its export resolved leaves a task half done: no
   guest code runs in that store again.
 - Every slot of a vector is blanked before it is filled, so an error half

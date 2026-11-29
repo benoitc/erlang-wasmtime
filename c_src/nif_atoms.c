@@ -247,6 +247,9 @@ static const struct {
      "out of bounds array access"},
     {"struct only has", "link", "out_of_bounds", "no such field"},
     {"failed to open file", "link", "file_error", "cannot read module file"},
+    /* this project's patch: a writer a host function left unresolved */
+    {"the host dropped a future", "trap", "dropped_future",
+     "the host closed a future without resolving it"},
 };
 
 /* "unknown import: `module::name` has not been defined" puts the two names

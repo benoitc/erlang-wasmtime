@@ -1,7 +1,11 @@
 //! Exports that take and return streams and futures, for
 //! wasmtime_component_streams_SUITE.
 
-wit_bindgen::generate!({ world: "streams", async: true, generate_all });
+wit_bindgen::generate!({
+    world: "streams",
+    async: ["-import:host#sync-feed", "all"],
+    generate_all,
+});
 
 use exports::run::Guest;
 use std::cell::RefCell;
@@ -208,6 +212,47 @@ impl Guest for Component {
             }
         });
         rx
+    }
+
+    async fn sum_feed() -> u32 {
+        Self::sum_stream(host::feed().await).await
+    }
+
+    async fn sum_sync_feed() -> u32 {
+        Self::sum_stream(host::sync_feed()).await
+    }
+
+    async fn relay_feed() -> StreamReader<u8> {
+        host::feed().await
+    }
+
+    async fn join_words() -> String {
+        Self::join(host::words().await).await
+    }
+
+    async fn ask() -> u32 {
+        host::answer().await.await
+    }
+
+    async fn relay_answer() -> FutureReader<u32> {
+        host::answer().await
+    }
+
+    async fn drop_feed() {
+        drop(host::feed().await);
+    }
+
+    async fn give(chunks: u32, size: u32) -> u32 {
+        let stream = Self::make_stream(1, chunks, size).await;
+        host::take(stream).await
+    }
+
+    async fn give_future(x: u32) -> u32 {
+        let (tx, rx) = wit_future::new(|| 0);
+        wit_bindgen::spawn_local(async move {
+            let _ = tx.write(x).await;
+        });
+        host::check(rx).await
     }
 
     async fn written() -> u32 {

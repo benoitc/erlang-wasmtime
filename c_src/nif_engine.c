@@ -43,6 +43,14 @@ int channels_available(void) {
 #endif
 }
 
+int host_streams_available(void) {
+#if NIF_HAVE_ASYNC_API
+  return channels_available() && wasmtime_component_linker_instance_add_func_streams != NULL;
+#else
+  return 0;
+#endif
+}
+
 int streams_available(void) {
 #if NIF_HAVE_ASYNC_API
   return async_available() && wasmtime_component_func_call_streams_blocking != NULL;

@@ -133,6 +133,34 @@ static int match_key(ErlNifEnv *env, ERL_NIF_TERM imports, const char *iface, si
   return 0;
 }
 
+#if NIF_HAVE_ASYNC_API
+static wasmtime_error_t *component_host_streams_callback(
+    void *envp, wasmtime_context_t *ctx, const wasmtime_component_func_type_t *ty,
+    wasmtime_component_val_t *args, size_t nargs, wasmtime_component_val_t *results,
+    size_t nresults, wasmtime_component_end_t **ends, wasmtime_component_channel_t **writer);
+
+/* Whether a parameter or the result is itself a stream or future. */
+static int has_streams(const wasmtime_component_func_type_t *ft) {
+  size_t n = wasmtime_component_func_type_param_count(ft);
+  int found = 0;
+  wasmtime_component_valtype_t t;
+  for (size_t i = 0; !found && i < n; i++) {
+    const char *name;
+    size_t len;
+    wasmtime_component_func_type_param_nth(ft, i, &name, &len, &t);
+    found =
+        t.kind == WASMTIME_COMPONENT_VALTYPE_STREAM || t.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE;
+    wasmtime_component_valtype_delete(&t);
+  }
+  if (!found && wasmtime_component_func_type_result(ft, &t)) {
+    found =
+        t.kind == WASMTIME_COMPONENT_VALTYPE_STREAM || t.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE;
+    wasmtime_component_valtype_delete(&t);
+  }
+  return found;
+}
+#endif
+
 static wasmtime_error_t *add_host_func(linker_entry_t *le, wasmtime_component_linker_instance_t *li,
                                        const char *fname, size_t flen,
                                        const wasmtime_component_func_type_t *type, char *module,
@@ -143,6 +171,10 @@ static wasmtime_error_t *add_host_func(linker_entry_t *le, wasmtime_component_li
   fn->name = name;
   fn->type = NULL; /* the callback gets the component function type itself */
 #if NIF_HAVE_ASYNC_API
+  if (host_streams_available() && has_streams(type))
+    return wasmtime_component_linker_instance_add_func_streams(
+        li, fname, flen, wasmtime_component_func_type_async(type), component_host_streams_callback,
+        (void *)(uintptr_t)idx, NULL);
   /* an `async func` import takes only a concurrent host function */
   if (async_available() && wasmtime_component_func_type_async(type))
     return wasmtime_component_linker_instance_add_func_concurrent_blocking(
@@ -154,9 +186,21 @@ static wasmtime_error_t *add_host_func(linker_entry_t *le, wasmtime_component_li
                                                      (void *)(uintptr_t)idx, NULL);
 }
 
+/* A parameter or result of a host function: a stream or future of a payload
+ * that crosses, with a library that can hand it over, or a value that
+ * crosses. */
+static int end_crosses(const wasmtime_component_valtype_t *t) {
+  wasmtime_component_valtype_t payload;
+  int s = host_streams_available() ? cstream_type(t, &payload) : 0;
+  if (s > 0) wasmtime_component_valtype_delete(&payload);
+  return s > 0 || (s == 0 && ctype_crosses(t));
+}
+
 /* A host function's arguments come from the guest and cross through the C
  * API before the callback runs: one that cannot cross is refused at link
- * time (ctype_crosses). */
+ * time (ctype_crosses), as is a stream or future result of a payload that
+ * cannot. A stream or future that is itself a parameter or the result goes
+ * through the streams callback. */
 static int params_cross(const wasmtime_component_func_type_t *ft) {
   size_t n = wasmtime_component_func_type_param_count(ft);
   int ok = 1;
@@ -165,8 +209,14 @@ static int params_cross(const wasmtime_component_func_type_t *ft) {
     size_t len;
     wasmtime_component_valtype_t t;
     wasmtime_component_func_type_param_nth(ft, i, &name, &len, &t);
-    ok = ctype_crosses(&t);
+    ok = end_crosses(&t);
     wasmtime_component_valtype_delete(&t);
+  }
+  wasmtime_component_valtype_t r;
+  if (ok && host_streams_available() && wasmtime_component_func_type_result(ft, &r)) {
+    if (r.kind == WASMTIME_COMPONENT_VALTYPE_STREAM || r.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE)
+      ok = end_crosses(&r);
+    wasmtime_component_valtype_delete(&r);
   }
   return ok;
 }
@@ -671,10 +721,12 @@ done:
 
 /* Runs on the instance thread inside a component call: the same exchange
  * as a core import, with WIT values. The Erlang side answers {ok, Value}. */
-wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
-                                          const wasmtime_component_func_type_t *ty,
-                                          wasmtime_component_val_t *args, size_t nargs,
-                                          wasmtime_component_val_t *results, size_t nresults) {
+static wasmtime_error_t *serve_host_call(void *envp, wasmtime_context_t *ctx,
+                                         const wasmtime_component_func_type_t *ty,
+                                         wasmtime_component_val_t *args, size_t nargs,
+                                         wasmtime_component_val_t *results, size_t nresults,
+                                         struct wasmtime_component_end_t **ends,
+                                         struct wasmtime_component_channel_t **writer) {
   instance_t *inst = wasmtime_context_get_data(ctx);
   hostfn_t *fn = &inst->wasm.entry->hostfns[(uintptr_t)envp];
   const char *fail = NULL;
@@ -685,8 +737,26 @@ wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
     size_t pl;
     wasmtime_component_valtype_t pt;
     int has = wasmtime_component_func_type_param_nth(ty, i - 1, &pn, &pl, &pt);
-    list =
-        enif_make_list_cell(menv, cval_to_term(menv, inst, &args[i - 1], has ? &pt : NULL), list);
+    ERL_NIF_TERM arg;
+#if NIF_HAVE_ASYNC_API
+    if (ends && ends[i - 1]) {
+      /* the host's end of it, which the fun is given */
+      wasmtime_component_channel_t *channel = NULL;
+      wasmtime_error_t *e =
+          wasmtime_component_channel_from_end(ctx, instance_channels(inst), ends[i - 1], &channel);
+      ends[i - 1] = NULL;
+      if (e) {
+        for (size_t k = 0; k + 1 < i; k++)
+          if (ends[k]) wasmtime_component_end_delete(ends[k]);
+        if (has) wasmtime_component_valtype_delete(&pt);
+        enif_free_env(menv);
+        return e;
+      }
+      arg = end_add(inst, menv, channel, has && pt.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE);
+    } else
+#endif
+      arg = cval_to_term(menv, inst, &args[i - 1], has ? &pt : NULL);
+    list = enif_make_list_cell(menv, arg, list);
     if (has) wasmtime_component_valtype_delete(&pt);
   }
   ERL_NIF_TERM value;
@@ -695,7 +765,13 @@ wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
   if (st == HOST_OK && nresults == 1) {
     wasmtime_component_valtype_t rt;
     if (wasmtime_component_func_type_result(ty, &rt)) {
-      why = term_to_cval(inst->host.reply_env, inst, value, &rt, &results[0]);
+#if NIF_HAVE_ASYNC_API
+      if (writer && (rt.kind == WASMTIME_COMPONENT_VALTYPE_STREAM ||
+                     rt.kind == WASMTIME_COMPONENT_VALTYPE_FUTURE))
+        why = give_writer(inst, inst->host.reply_env, value, &rt, writer);
+      else
+#endif
+        why = term_to_cval(inst->host.reply_env, inst, value, &rt, &results[0]);
       if (why) fail = "result_type";
       wasmtime_component_valtype_delete(&rt);
     }
@@ -706,6 +782,22 @@ wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
   wasm_trap_delete(trap);
   return wasmtime_error_new("host error");
 }
+
+wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
+                                          const wasmtime_component_func_type_t *ty,
+                                          wasmtime_component_val_t *args, size_t nargs,
+                                          wasmtime_component_val_t *results, size_t nresults) {
+  return serve_host_call(envp, ctx, ty, args, nargs, results, nresults, NULL, NULL);
+}
+
+#if NIF_HAVE_ASYNC_API
+static wasmtime_error_t *component_host_streams_callback(
+    void *envp, wasmtime_context_t *ctx, const wasmtime_component_func_type_t *ty,
+    wasmtime_component_val_t *args, size_t nargs, wasmtime_component_val_t *results,
+    size_t nresults, wasmtime_component_end_t **ends, wasmtime_component_channel_t **writer) {
+  return serve_host_call(envp, ctx, ty, args, nargs, results, nresults, ends, writer);
+}
+#endif
 
 /* --------------------------------------------------- imports, exports */
 

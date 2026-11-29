@@ -231,8 +231,7 @@ Notes:
 
 - `T` is a boolean, a number or a string (a `future` may also hold a
   `char`). A stream or future of anything else, or nested inside another
-  type, is refused with `kind => unsupported_type`, and so is one given to or
-  returned by a host function.
+  type, is refused with `kind => unsupported_type`.
 - `stream_limit`, 8 MiB by default, bounds what one call's result may hold:
 
 ```erlang
@@ -247,7 +246,7 @@ Notes:
   stream is stopped by `timeout`; one that can make no progress traps with
   `async_deadlock`.
 - It needs a library with this project's patches (`features/0`,
-  `component_streams`).
+  `component_streams`; `component_host_streams` for the next section but one).
 
 ## Read a stream while the guest writes
 
@@ -310,8 +309,64 @@ end),
   an error when the guest traps or had to be interrupted.
 - `host_sink/2,3` calls your fun with at most `Max` elements at a time, then
   with `eof`. It answers `ok`, or `closed` to drop the end.
-- Sinks run in the process that set them, inside `pump/2` and `host_read/3` on
-  that instance, and get `eof` from `wasmtime_component:destroy/1,2`.
+- Sinks run in the process that set them, inside `pump/2`, `host_read/3` and
+  `host_write/3` on that instance, and get `eof` from
+  `wasmtime_component:destroy/1,2`.
+
+## Streams in host functions
+
+A host function whose result is a stream or future returns it whole, as an
+argument is given:
+
+```erlang
+Feed = fun(_Inst, []) -> {ok, [<<1, 2, 3>>]} end,
+Answer = fun(_Inst, []) -> {ok, [42]} end.
+```
+
+To write while the guest reads, make a stream, return the guest's end and keep
+the writer:
+
+```erlang
+Self = self(),
+Feed = fun(_Inst, []) ->
+    {Guest, Writer} = wasmtime_async:host_stream(u8),
+    Self ! {writer, Writer},
+    {ok, [Guest]}
+end,
+{ok, I} = wasmtime:instantiate(Component, #{imports => #{{~"host", ~"feed"} => Feed}}),
+{ok, Echo} = wasmtime_component:start_async(I, ~"relay-feed", {[], {stream, u8}}, []),
+Writer = receive {writer, W} -> W end,
+ok = wasmtime_async:host_write(Writer, ~"hello", 5000),
+{ok, ~"hello"} = wasmtime_async:host_read(Echo, 100, 5000),
+ok = wasmtime_async:host_close(Writer).
+```
+
+A function given a stream or future gets your end of it. The guest waits for
+the function, so the function cannot read it: hand it to a sink, or send it to
+whoever reads it after the call:
+
+```erlang
+Take = fun(_Inst, [Stream]) ->
+    ok = wasmtime_async:host_sink(Stream, fun(Chunk) -> save(Chunk) end),
+    {ok, [0]}
+end,
+{ok, _} = wasmtime:call(I, ~"give", [3, 1024]),
+{finished, 0} = wasmtime_component:pump(I, 5000).
+```
+
+- `host_stream/1`, `host_future/1` work only inside a host function. Resolve a
+  future with `host_future_resolve/2`; closing it unresolved traps the guest
+  that reads it (`kind => dropped_future`).
+- `host_write/3` answers `ok` once the guest's end has room, one write ahead of
+  what the guest took, and `{error, dropped}` when the guest dropped its end.
+  The guest reads when it next runs.
+- Inside a host function, `host_read/3`, `pump/2` and a write to an earlier
+  writer of the instance answer `{error, reentrant}`; `host_close/1` takes
+  effect at the next pump or read.
+- Close or sink every stream you are given: a guest writing into one nobody
+  reads waits for ever, and a call waiting on it ends at its `timeout`.
+- Sinks set by a function served by a `host` process are not run: send the end
+  to the process that calls the instance.
 
 ## Notes
 

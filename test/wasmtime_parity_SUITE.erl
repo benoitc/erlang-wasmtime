@@ -184,20 +184,16 @@ manifest() ->
         {wasm_async,
             [
                 {host_close, 1},
+                {host_future, 1},
                 {host_future_await, 2},
+                {host_future_resolve, 2},
                 {host_read, 3},
                 {host_sink, 2},
-                {host_sink, 3}
-            ],
-            {here, wasmtime_async}},
-        {wasm_async,
-            [
-                {host_future, 1},
-                {host_future_resolve, 2},
+                {host_sink, 3},
                 {host_stream, 1},
                 {host_write, 3}
             ],
-            {phase, 6, wasmtime_async}},
+            {here, wasmtime_async}},
         {wasm_component, [{acquire, 1}, {release, 1}, {restore, 3}, {snapshot, 2}],
             {deferred, "`preinit/3` for components"}},
         {wasi, [{imports, 1}, {run, 1}, {run, 2}], {here, wasmtime_wasi}},

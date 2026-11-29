@@ -8,7 +8,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Area | Status |
 |---|---|
 | Compile from binary or `.wat` text | yes, dirty CPU scheduler |
-| WebAssembly proposals | Wasmtime 51 defaults, verified by compiling probe modules: bulk memory, wide arithmetic, reference types, multi-value, SIMD, relaxed SIMD, tail calls, extended const, multi-memory, memory64, exceptions, GC and typed function references, threads and shared memories |
+| WebAssembly proposals | Wasmtime 51 defaults, verified by compiling probe modules: bulk memory, wide arithmetic, reference types, multi-value, SIMD, relaxed SIMD, tail calls, extended const, multi-memory, memory64, exceptions, GC and typed function references, and atomic instructions on ordinary memories; no threads (see "Deferred") |
 | Instantiate with host functions | yes, function imports only; an import you give wins over the WASI function of the same name; `instantiate/3` takes the import map as erlang_wasm does, `instantiate/2` the import map or the options |
 | Call exports | yes, `i32`, `i64`, `f32`, `f64`, `v128` values |
 | Traps | erlang_wasm's kinds, `class => trap` or `exhaustion` (fuel, call stack) |
@@ -102,6 +102,8 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | Import of another type | `link`, `incompatible_import_type` |
 | An import map value that is no fun and no `{Module, Function}` | `link`, `bad_import` |
 | Non-function import from Erlang | `link`, `unsupported_import` |
+| Instantiating a module with a shared memory | `link`, `unsupported` |
+| A component using a thread built-in, such as `thread.index` | `invalid`, `invalid_module` |
 | A module needing more memory, tables or instances than allowed | `exhaustion`, `memory_limit`, `table_limit` or `instance_limit` |
 | `exnref` in a call or host signature, or `v128` and references in one signature | `link`, `unsupported_type` |
 | A reference used with another instance | `trap`, `foreign_reference` |
@@ -205,6 +207,10 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 - **`wasm:encode/1`.** erlang_wasm writes a module it holds as `.wasm`
   bytes. Wasmtime does not keep the module in a form it can write back;
   `wat2wasm/1` covers the text format.
+- **`wasm:precompile/2`, `preload/1` and `preload_app/1`.** They build and
+  load code for erlang_wasm's compiled tier ahead of time. Wasmtime compiles
+  a whole module when it is loaded; `serialize/1` and `deserialize_file/1`
+  keep the result for the next start (see [precompiled](precompiled.md)).
 - **HTTP/2.** erlang_wasm's `wasi_http_h2` transport has no counterpart.
 - **Creating GC structs and arrays from Erlang.** Values the guest creates
   can be read and written field by field; creating one needs a type handle
@@ -279,6 +285,15 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 - **Unversioned WASI imports.** A component importing `wasi:*` without a
   version (accepted by erlang_wasm) is a link error: Wasmtime links WASI
   by version.
-- **Spawning guest threads.** The threads proposal validates and shared
-  memories can be declared, but nothing lets a guest start a thread: there is
-  no `wasi-threads` and no host function for it. A module is one thread.
+- **Threads and shared memories.** A module may declare a shared memory and
+  compiles, but is not instantiated. A guest in `memory.atomic.wait` on one
+  cannot be interrupted: a wait with no timeout, which nothing here could
+  wake, keeps the instance's thread for as long as the node runs, and
+  `destroy/1` waits for it. Wasmtime leaves shared memories off by default
+  for the same family of reasons. Nothing would let a guest start a thread
+  either (no `wasi-threads`), and instances cannot share a memory.
+  erlang_wasm runs one agent per process over a `wasm_memory` shared memory.
+- **Component model threads.** `thread.new-indirect`, `thread.index` and the
+  other cooperative thread built-ins are refused when the component is
+  compiled: Wasmtime's C API cannot enable them, and Wasmtime calls its
+  support very incomplete. erlang_wasm runs them.

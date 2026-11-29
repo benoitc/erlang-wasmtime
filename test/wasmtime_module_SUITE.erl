@@ -36,7 +36,9 @@
     cache_load_file/1,
     cache_full/1,
     cache_not_started/1,
-    names_for_erlang_wasm/1
+    names_for_erlang_wasm/1,
+    shared_memory_is_refused/1,
+    component_threads_are_refused/1
 ]).
 
 all() ->
@@ -52,7 +54,9 @@ groups() ->
             module_export_kinds,
             module_func_types,
             module_reuse_across_processes,
-            module_validation_rejects_bad_types
+            module_validation_rejects_bad_types,
+            shared_memory_is_refused,
+            component_threads_are_refused
         ]},
         {precompiled, [parallel], [
             serialize_roundtrip,
@@ -632,4 +636,29 @@ names_for_erlang_wasm(_) ->
     ok = wasmtime:pin(Inst, some_ref),
     ok = wasmtime:release(Inst, some_ref),
     ok = wasmtime:release_all(Inst),
+    ok.
+
+%% A wait on a shared memory cannot be interrupted, so none is instantiated
+%% (docs/features.md, "Deferred").
+shared_memory_is_refused(_) ->
+    {ok, Mod} = wasmtime:compile({wat, ~"(module (memory 1 1 shared))"}),
+    {error, #{class := link, kind := unsupported, msg := ~"shared memories are not supported"}} =
+        wasmtime:instantiate(Mod),
+    %% atomics on an ordinary memory work
+    {ok, Plain} = wasmtime:compile(
+        {wat,
+            ~"""
+        (module (memory 1)
+          (func (export "f") (result i32)
+            (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 5)))
+            (i32.atomic.load (i32.const 0))))
+        """}
+    ),
+    {ok, Inst} = wasmtime:instantiate(Plain),
+    {ok, [5]} = wasmtime:call(Inst, ~"f", []),
+    ok.
+
+component_threads_are_refused(_) ->
+    {error, #{class := invalid, kind := invalid_module}} =
+        wasmtime:compile({wat, ~"(component (core func (canon thread.index)))"}),
     ok.

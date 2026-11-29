@@ -1,6 +1,6 @@
 # Parity with erlang_wasm
 
-Goal: everything a user of erlang_wasm 0.12.0 can call works here with the
+Goal: everything a user of erlang_wasm 0.14.0 can call works here with the
 same name, arity, options and result shape, or is refused with an error and
 listed under "Deferred" in `docs/features.md` with the reason. Modules keep
 the `wasmtime_` prefix. Where the two differed, this library changed to match
@@ -48,7 +48,8 @@ function neither lists. Update both together.
 | `wasm_javascript_command`, `wasm_python_command` | `wasmtime_*_command` | done |
 | `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |
 | `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | done; cases about the journal, registered actions and a suspended reaper left out |
-| `wasm_jit`, `wasm_code_cache`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); shared memory phase 7 |
+| `wasm`: `precompile`, `preload`, `preload_app` (0.14) | `serialize`, `deserialize_file` | refused: Wasmtime has one tier |
+| `wasm_jit`, `wasm_code_cache`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); shared memories refused (an endless wait cannot be stopped) |
 
 ## Options
 
@@ -88,7 +89,8 @@ runs the same failing calls on both runtimes.
 | linking non-function externs across instances | refused |
 | streams and futures | done: whole values, reading results, sinks, host functions; compound elements, `error-context` and written arguments refused |
 | unversioned WASI imports | phase 7 |
-| WASI 0.3 cooperative threads, NaN payloads, `wasi_unstable` | phase 7, spikes |
+| shared memories, component cooperative threads | refused |
+| NaN payloads, `wasi_unstable` | phase 7, spikes |
 
 ## Phases
 

@@ -211,7 +211,8 @@ Keep this code on one runtime:
 | a component's raw host function, taking flat values | erlang_wasm's receives the core values; here a two-argument fun receives terms. Use `import_fun/2` |
 | component snapshots and live streams | not available here |
 | WASI import maps you change or wrap | Wasmtime implements WASI itself |
-| `wasi_http_h1`, HTTP/2, HTTP rules by host name, `wasi:nn` | not available here |
+| `wasi_http_h1`, HTTP/2, HTTP rules by host name | not available here |
+| `wasi_nn` | `wasmtime_wasi_nn`; destroy the instance with its `close_resource/1`, see [wasi:nn](wasi-nn.md) |
 | `max_sockets` or `timeout` in a network grant | refused here |
 | cleanup action registration, and the conformance cases about it | not available here |
 

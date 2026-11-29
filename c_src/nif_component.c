@@ -273,12 +273,37 @@ static wasmtime_error_t *host_resource_dropped(void *data, wasmtime_context_t *c
 
 /* Defines the resource `rname` of an interface as a host resource: its type
  * id is its rank among the entry's host resources, which nif_cvalues.c
- * uses to tell a host handle from a guest one. Takes `module`. */
+ * uses to tell a host handle from a guest one. A resource an interface `use`s
+ * from another has the other's type in the component: it gets the same host
+ * type and the same drop. Takes `module`. */
 #define MAX_HOST_RESOURCES 32
 #define DROP_PREFIX "[resource-drop]"
-static wasmtime_error_t *add_host_resource(linker_entry_t *le,
+/* The host resources of the entry being built, by the type the component
+ * gives each. */
+typedef struct {
+  wasmtime_component_resource_type_t *type[MAX_HOST_RESOURCES]; /* owned */
+  size_t drop[MAX_HOST_RESOURCES];                              /* index in hostfns */
+} defined_t;
+
+static wasmtime_error_t *define_resource(wasmtime_component_linker_instance_t *li,
+                                         const char *rname, size_t rlen, uint32_t id, size_t drop) {
+  wasmtime_component_resource_type_t *rt = wasmtime_component_resource_type_new_host(id);
+  wasmtime_error_t *e = wasmtime_component_linker_instance_add_resource(
+      li, rname, rlen, rt, host_resource_dropped, (void *)(uintptr_t)drop, NULL);
+  wasmtime_component_resource_type_delete(rt);
+  return e;
+}
+
+static wasmtime_error_t *add_host_resource(linker_entry_t *le, defined_t *defined,
                                            wasmtime_component_linker_instance_t *li,
-                                           const char *rname, size_t rlen, char *module) {
+                                           const char *rname, size_t rlen,
+                                           const wasmtime_component_resource_type_t *type,
+                                           char *module) {
+  for (uint32_t id = 0; id < le->nhostres; id++)
+    if (wasmtime_component_resource_type_equal(defined->type[id], type)) {
+      enif_free(module);
+      return define_resource(li, rname, rlen, id, defined->drop[id]);
+    }
   if (le->nhostres == MAX_HOST_RESOURCES) {
     enif_free(module);
     return wasmtime_error_new("too many host resources in one component");
@@ -291,12 +316,10 @@ static wasmtime_error_t *add_host_resource(linker_entry_t *le,
   memcpy(fn->name + sizeof DROP_PREFIX - 1, rname, rlen);
   fn->name[sizeof DROP_PREFIX - 1 + rlen] = 0;
   fn->type = NULL;
-  wasmtime_component_resource_type_t *rt =
-      wasmtime_component_resource_type_new_host(le->nhostres++);
-  wasmtime_error_t *e = wasmtime_component_linker_instance_add_resource(
-      li, rname, rlen, rt, host_resource_dropped, (void *)(uintptr_t)idx, NULL);
-  wasmtime_component_resource_type_delete(rt);
-  return e;
+  uint32_t id = le->nhostres++;
+  defined->type[id] = wasmtime_component_resource_type_clone(type);
+  defined->drop[id] = idx;
+  return define_resource(li, rname, rlen, id, idx);
 }
 
 static ERL_NIF_TERM bind_component_imports(linker_entry_t *le, module_res_t *m, ErlNifEnv *env,
@@ -313,14 +336,17 @@ static ERL_NIF_TERM bind_component_imports(linker_entry_t *le, module_res_t *m, 
   size_t n = wasmtime_component_type_import_count(ct, engine);
   wasmtime_error_t *e = NULL;
   int refused = 0;
-  for (size_t i = 0; i < n && !e && !refused && nfuncs < nkeys; i++) {
+  defined_t defined;
+  /* every import: an interface may use a resource after the last function the
+   * caller serves */
+  for (size_t i = 0; i < n && !e && !refused; i++) {
     const char *iname;
     size_t ilen;
     wasmtime_component_item_t item;
     if (!import_nth(ct, engine, i, &iname, &ilen, &item)) continue;
     char *module, *name;
     if (item.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC) {
-      if (match_key(env, imports, "", 0, iname, ilen, &module, &name)) {
+      if (nfuncs < nkeys && match_key(env, imports, "", 0, iname, ilen, &module, &name)) {
         if (params_cross(item.of.component_func)) {
           wasmtime_component_linker_instance_t *root = wasmtime_component_linker_root(le->clinker);
           e = add_host_func(le, root, iname, ilen, item.of.component_func, module, name);
@@ -350,10 +376,10 @@ static ERL_NIF_TERM bind_component_imports(linker_entry_t *le, module_res_t *m, 
             e = wasmtime_component_linker_instance_add_instance(root, iname, ilen, &li);
           }
           if (!e)
-            e = add_host_resource(le, li, fname, flen, module);
+            e = add_host_resource(le, &defined, li, fname, flen, fitem.of.resource, module);
           else
             enif_free(module);
-        } else if (fitem.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC &&
+        } else if (fitem.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC && nfuncs < nkeys &&
                    match_key(env, imports, iname, ilen, fname, flen, &module, &name)) {
           if (!li) {
             root = wasmtime_component_linker_root(le->clinker);
@@ -376,6 +402,8 @@ static ERL_NIF_TERM bind_component_imports(linker_entry_t *le, module_res_t *m, 
     wasmtime_component_item_delete(&item);
   }
   wasmtime_component_type_delete(ct);
+  for (uint32_t id = 0; id < le->nhostres; id++)
+    wasmtime_component_resource_type_delete(defined.type[id]);
   if (refused) {
     if (e) wasmtime_error_delete(e);
     return mk_error_s(out, "link", "unsupported_type", NOT_CROSSING);

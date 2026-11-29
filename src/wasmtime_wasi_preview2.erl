@@ -17,6 +17,10 @@ options and nothing else.
 %% for wasmtime_http_serve
 -export([with_instance/4]).
 
+%% wasmtime_wasi_nn's default, and Wasmtime's own transfer limit
+-define(MAX_TENSOR_BYTES, 16 * 1024 * 1024).
+-define(TRANSFER_LIMIT, 128 * 1024 * 1024).
+
 -export_type([command_options/0, command_result/0, serve_request/0, serve_result/0]).
 
 -doc """
@@ -30,6 +34,9 @@ options and nothing else.
 - `http_transport`, `http_tls`: as the `wasi` option's.
 - `http_max_body_bytes`: the bound on a request's body and a response's,
   8 MiB when left out.
+- `nn`: a `t:wasmtime_wasi_nn:grant/0`, giving the component `wasi:nn`; for
+  `run_command/3` only. Without it a component importing `wasi:nn` is
+  refused. See [wasi:nn](wasi-nn.md).
 - `timeout`, `fuel`, `max_memory_pages`: the limits of `wasmtime_limits`.
 - `compile => true`: do not keep the component in the module cache.
 
@@ -48,6 +55,7 @@ erlang_wasm's `stdout_limit` and `stdin_dir` are refused with
     resource_limit => non_neg_integer() | infinity,
     http_transport => module(),
     http_tls => list(),
+    nn => wasmtime_wasi_nn:grant(),
     compile => boolean(),
     timeout => timeout(),
     fuel => pos_integer() | infinity,
@@ -88,7 +96,8 @@ run_command(Component, Stdin, Options) when is_binary(Stdin), is_map(Options) ->
     Captured = fun(Wasi) ->
         Wasi#{stdin => {binary, Stdin}, stdout => capture, stderr => capture}
     end,
-    with_instance(Component, Options, Captured, fun(_, Inst) ->
+    {Imports, Limits} = nn(Options),
+    with_instance(Component, maps:remove(nn, Options), Captured, Imports, Limits, fun(_, Inst) ->
         Result = wasmtime:run(Inst),
         {ok, {Out, Err, _Dropped}} = wasmtime:read_output(Inst),
         outcome(Result, #{stdout => Out, stderr => Err})
@@ -128,6 +137,9 @@ run_serve(Component, Request, Options) when is_map(Request), is_map(Options) ->
     fun((wasmtime:module_ref(), wasmtime:instance()) -> Result)
 ) -> Result | wasmtime:error().
 with_instance(Component, Options, Adjust, Use) ->
+    with_instance(Component, Options, Adjust, #{}, #{}, Use).
+
+with_instance(Component, Options, Adjust, Imports, Extra, Use) ->
     Known =
         [args, env, preopen, writable, preopens, network, initial_cwd, compile] ++
             [http_max_body_bytes, http_transport, http_tls],
@@ -135,7 +147,8 @@ with_instance(Component, Options, Adjust, Use) ->
     case maps:keys(maps:without(Known ++ Limits, Options)) of
         [] ->
             Wasi = Adjust(wasi(Options)),
-            instantiated(Component, Options, (maps:with(Limits, Options))#{wasi => Wasi}, Use);
+            Opts = maps:merge(Extra, (maps:with(Limits, Options))#{wasi => Wasi}),
+            instantiated(Component, Options, Imports, Opts, Use);
         Keys ->
             unsupported(Keys)
     end.
@@ -155,24 +168,58 @@ wasi(Options) ->
         http => http(Grant)
     }.
 
-instantiated(Component, Options, Opts, Use) ->
+%% The imports of the `nn` grant, and room for its tensors to cross: a list of
+%% bytes counts about 32 per byte against `transfer_limit`.
+nn(#{nn := Grant}) ->
+    Tensors = maps:get(max_tensor_bytes, Grant, ?MAX_TENSOR_BYTES),
+    Room =
+        case wasmtime:features() of
+            #{wasi_limits := true} -> #{transfer_limit => ?TRANSFER_LIMIT + 40 * Tensors};
+            %% such a library keeps Wasmtime's own
+            #{wasi_limits := false} -> #{}
+        end,
+    {wasmtime_wasi_nn:imports(Grant), Room};
+nn(#{}) ->
+    {#{}, #{}}.
+
+%% What the run's host calls keep in this process goes with the instance:
+%% each resource made during it that the component did not drop.
+closing(Imports, Run) when map_size(Imports) =:= 0 ->
+    Run();
+closing(_, Run) ->
+    Before = wasmtime_component:host_live(),
+    try
+        Run()
+    after
+        lists:foreach(fun close/1, wasmtime_component:host_live() -- Before)
+    end.
+
+close(Handle) ->
+    {ok, Resource} = wasmtime_component:host_get(Handle),
+    ok = wasmtime_wasi_nn:close_resource(Resource),
+    ok = wasmtime_component:host_drop(Handle).
+
+instantiated(Component, Options, Imports, Opts, Use) ->
     maybe
         {ok, Module} ?= module(Component, Options),
         %% the cache claim goes back however the run ends
         try
-            case wasmtime:instantiate(Module, #{}, Opts) of
-                {ok, Inst} ->
-                    try
-                        Use(Module, Inst)
-                    after
-                        ok = wasmtime:destroy(Inst)
-                    end;
-                {error, _} = Error ->
-                    Error
-            end
+            closing(Imports, fun() -> run_once(Module, Imports, Opts, Use) end)
         after
             ok = release(Component, Options, Module)
         end
+    end.
+
+run_once(Module, Imports, Opts, Use) ->
+    case wasmtime:instantiate(Module, Imports, Opts) of
+        {ok, Inst} ->
+            try
+                Use(Module, Inst)
+            after
+                ok = wasmtime:destroy(Inst)
+            end;
+        {error, _} = Error ->
+            Error
     end.
 
 outcome(ok, Output) ->

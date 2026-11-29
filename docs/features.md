@@ -27,6 +27,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Reading streams as they are written | `wasmtime_component:start_async/4,5`, `pump/2` and `wasmtime_async` `host_read/3`, `host_future_await/2`, `host_sink/2,3`, `host_close/1`, one chunk in flight per end; `features/0`, `component_live_streams` |
 | Streams in host functions | a host function returns a stream or future whole, or writes it with `wasmtime_async` `host_stream/1`, `host_future/1`, `host_write/3`, `host_future_resolve/2`, and gets its end of one it is given; `features/0`, `component_host_streams` |
 | Component async | `async func` exports through `call/3,4` and `async func` imports as host functions, on libraries with this project's patches (`features/0`, `component_async`); see [components](components.md) |
+| `wasi:nn` | `wasmtime_wasi_nn`: the `0.2.0-rc-2024-10-28` imports over your backend module, or `nn` on `run_command/3`; see [wasi:nn](wasi-nn.md) |
 | Host resources | a `resource` in an interface the import map serves is the host's: `wasmtime_component:host_new/2,3`, `host_get/1`, `host_update/2`, `host_drop/1`, `host_live/0`; the guest's drop removes the entry, or calls your `[resource-drop]<name>` fun |
 | WASI 0.2 | for components with a `wasi` option: the same keys as preview 1, `run/1,2`, streamed stdin and stdout, `clocks => monotonic` traps the wall clock (`kind => clock_refused`); `http` grants `wasi:http/outgoing-handler`, to any server or to listed addresses, on full builds; `network` grants `wasi:sockets` the same way; `initial_cwd` |
 | Network grants | erlang_wasm's `wasi_net` form: `connect` and `listen` rules by address prefix and port, `resolve`, `tcp`, `udp`; checked by Wasmtime on every address, and an HTTP request connects to the address that passed; on libraries with this project's patches (`features/0`, `wasi_limits`) |
@@ -162,6 +163,8 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | `run_serve/3` on a library that cannot serve; a request that is not one | `link`, `unavailable` or `badarg` |
 | `wasmtime_http_listener:start/1` with `transport => h2` or an unknown option; a value it cannot take | `link`, `unsupported_option` or `badarg` |
 | A host resource past `resource_limit` | `trap`, `resource_limit_reached` |
+| A `wasi:nn` tensor past the grant's `max_tensor_bytes` | `trap`, `nn_tensor_limit_reached` |
+| A guest using a dropped host handle, or one of another type | `trap` (erlang_wasm's `wasi:nn` answers `invalid-argument`) |
 | More data from a component in one call than `transfer_limit` | `exhaustion`, `hostcall_fuel` |
 | A `profile` other than `plugin` or `script` | `link`, `unknown_profile` |
 | erlang_wasm's `max_depth` anywhere, `max_heap_words` or `max_host_calls` on `instantiate` or `call`, or a limit of the wrong type | `link`, `invalid_limits` |

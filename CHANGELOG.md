@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Components can use `wasi:nn` with your own backend module, as on
+  erlang_wasm.
+- A component whose interfaces share a host resource can now be instantiated.
 - You can read a stream or future a component returns while it is still being
   written, with `start_async` and `wasmtime_async`, as on erlang_wasm. A slow
   reader holds the component back. `pump` runs what the component has left to

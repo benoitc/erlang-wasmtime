@@ -279,6 +279,8 @@ static ERL_NIF_TERM link_error(ErlNifEnv *env, const char *detail, size_t len) {
       {"exceeds memory limits", "exhaustion", "memory_limit", "memory limit exceeded"},
       {"exceeds table limits", "exhaustion", "table_limit", "table limit exceeded"},
       {"resource limit exceeded", "exhaustion", "instance_limit", "instance limit exceeded"},
+      {"shared memory support is disabled", "link", "unsupported",
+       "shared memories are not supported"},
   };
   ERL_NIF_TERM ctx = detail_ctx(env, detail, len);
   for (size_t i = 0; i < sizeof rows / sizeof *rows; i++)

@@ -129,6 +129,8 @@ manifest() ->
             {here, wasmtime}},
         {wasm, [{extern, 2}], {here, wasmtime}},
         {wasm, [{encode, 1}], {deferred, "`wasm:encode/1`"}},
+        {wasm, [{precompile, 2}, {preload, 1}, {preload_app, 1}],
+            {deferred, "`wasm:precompile/2`"}},
         {wasm_error,
             [
                 {add_context, 2},

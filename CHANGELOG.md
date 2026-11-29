@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A module with a shared memory is now refused with `kind => unsupported`.
+  Threads were listed as supported by mistake: no module with a shared memory
+  could be instantiated.
 - Components can use `wasi:nn` with your own backend module, as on
   erlang_wasm.
 - A component whose interfaces share a host resource can now be instantiated.

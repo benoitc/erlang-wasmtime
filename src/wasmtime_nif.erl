@@ -46,6 +46,8 @@
     preinit_global/2,
     preinit_table/2,
     features/0,
+    set_page_limit/1,
+    page_usage/0,
     version/0
 ]).
 -nifs([
@@ -93,6 +95,8 @@
     preinit_global/2,
     preinit_table/2,
     features/0,
+    set_page_limit/1,
+    page_usage/0,
     version/0
 ]).
 -on_load(init/0).
@@ -151,4 +155,6 @@ preinit_memory(_Handle, _Name) -> erlang:nif_error(not_loaded).
 preinit_global(_Handle, _Name) -> erlang:nif_error(not_loaded).
 preinit_table(_Handle, _Name) -> erlang:nif_error(not_loaded).
 features() -> erlang:nif_error(not_loaded).
+set_page_limit(_Pages) -> erlang:nif_error(not_loaded).
+page_usage() -> erlang:nif_error(not_loaded).
 version() -> erlang:nif_error(not_loaded).

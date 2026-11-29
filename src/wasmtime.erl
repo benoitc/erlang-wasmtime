@@ -216,7 +216,8 @@ components.md). See building.md, "Runtime-only builds".
     wasi_http_transport := boolean(),
     component_streams := boolean(),
     component_live_streams := boolean(),
-    component_host_streams := boolean()
+    component_host_streams := boolean(),
+    memory_budget := boolean()
 }.
 
 -doc """

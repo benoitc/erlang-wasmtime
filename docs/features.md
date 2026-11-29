@@ -37,6 +37,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Adapter conformance | `wasmtime_adapter_conformance`: cases a Common Test suite runs against any adapter |
 | Cleanup | after the answer, bounded node-wide (`cleanup_saturated`, `cleanup_stats/0`, `cleanup_requests/0`); directories of a dead worker or an earlier run removed |
 | Snapshot adapters | `wasmtime_javascript`, `wasmtime_lua`, `wasmtime_python`: the interpreter started once, restored per request; images shared between workers; a result channel; heap floors; `restore_ahead` |
+| Node memory budget | `wasmtime_engine` `set_page_limit/1`, `page_limit/0`, `pages_in_use/0`, `stats/0`: a cap on what all instances hold together, none unless set (or the `page_limit` environment key); libraries with this project's patches (`features/0`, `memory_budget`) |
 | Component limits | `resource_limit` (host and WASI resource handles), `transfer_limit` (bytes copied to the host per call), `http_max_body_bytes` (8 MiB by default), `http_max_field_bytes` |
 | Host functions in a dedicated process | `host => Pid` at instantiate, `handle_host_call/2` in that process |
 | Non-blocking calls | `call_async/3` and `await/2,3` |
@@ -103,6 +104,7 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | An import map value that is no fun and no `{Module, Function}` | `link`, `bad_import` |
 | Non-function import from Erlang | `link`, `unsupported_import` |
 | Instantiating a module with a shared memory | `link`, `unsupported` |
+| An instantiation past the node's page limit; `set_page_limit/1` on a library without `memory_budget` | `exhaustion`, `page_limit` (a later growth answers -1 to the guest); `link`, `unavailable` |
 | A component using a thread built-in, such as `thread.index` | `invalid`, `invalid_module` |
 | A module needing more memory, tables or instances than allowed | `exhaustion`, `memory_limit`, `table_limit` or `instance_limit` |
 | `exnref` in a call or host signature, or `v128` and references in one signature | `link`, `unsupported_type` |

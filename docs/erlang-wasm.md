@@ -212,6 +212,7 @@ Keep this code on one runtime:
 | component snapshots and live streams | not available here |
 | WASI import maps you change or wrap | Wasmtime implements WASI itself |
 | `wasi_http_h1`, HTTP/2, HTTP rules by host name | not available here |
+| `wasm_engine` | `wasmtime_engine`; no page limit unless you set one, where erlang_wasm defaults to 16384 pages |
 | `wasi_nn` | `wasmtime_wasi_nn`; destroy the instance with its `close_resource/1`, see [wasi:nn](wasi-nn.md) |
 | `max_sockets` or `timeout` in a network grant | refused here |
 | cleanup action registration, and the conformance cases about it | not available here |

@@ -43,6 +43,12 @@ ERL_NIF_TERM outcome(instance_t *inst, ErlNifEnv *out, wasmtime_error_t *e, wasm
     return mk_error_s(out, "trap", "clock_refused",
                       "the guest read the wall clock, which clocks => monotonic refuses");
   }
+  /* the node budget refused a memory the instance cannot do without */
+  if (inst->wasm.over_budget && !inst->wasm.instantiated && (e || trap)) {
+    if (e) wasmtime_error_delete(e);
+    if (trap) wasm_trap_delete(trap);
+    return mk_error_s(out, "exhaustion", "page_limit", "the node's memory page limit is reached");
+  }
   if (inst->interrupted_fired || inst->host.failed) {
     if (e) wasmtime_error_delete(e);
     if (trap) wasm_trap_delete(trap);

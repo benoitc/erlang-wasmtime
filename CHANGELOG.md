@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- You can cap the memory all instances on the node hold together, with
+  `wasmtime_engine`, as on erlang_wasm. There is no cap unless you set one.
 - A module with a shared memory is now refused with `kind => unsupported`.
   Threads were listed as supported by mistake: no module with a shared memory
   could be instantiated.

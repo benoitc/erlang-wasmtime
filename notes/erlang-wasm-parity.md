@@ -37,7 +37,7 @@ function neither lists. Update both together.
 | `wasi_http_h1` | none | refused: Wasmtime sends requests itself |
 | `wasi_http_listener` | `wasmtime_http_listener` | done; HTTP/1.1 only. Extra: `max_connections`, strict request parsing; ends with its starter; a component that cannot run fails `start/1` |
 | `wasi_http_h2` | none | refused: no HTTP/2 |
-| `wasi_nn` | `wasmtime_wasi_nn` | phase 7 |
+| `wasi_nn` | `wasmtime_wasi_nn` | done; a misused handle traps |
 | `wasm_instance_worker` | `wasmtime_instance_worker` | done |
 | `wasm_actor` | `wasmtime_actor` | done |
 | `wasm_script_worker`: `run`, `submit`, `await`, `cancel`, `start_link`, `stop`, `default_limits` | `wasmtime_script_worker` | done |
@@ -99,4 +99,4 @@ runs the same failing calls on both runtimes.
 5. Done: snapshot adapters, `restore_ahead`, the reaper (without journal,
    retries or registered actions), the result channel and the conformance kit.
 6. Patch batch C: streams and futures.
-7. `wasi_nn`, unversioned imports, spikes.
+7. `wasi_nn` done. Left: unversioned imports, spikes.

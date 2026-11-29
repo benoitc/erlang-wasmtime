@@ -89,6 +89,7 @@ The order the code enforces, with one file per step:
    | `wasmtime_component_async_SUITE` | component async, stopping a waiting guest, types that cannot cross |
    | `wasmtime_component_streams_SUITE` | streams and futures as whole values, `stream_limit` |
    | `wasmtime_component_live_SUITE` | streams and futures read while the guest writes them |
+   | `wasmtime_wasi_nn_SUITE` | `wasi:nn`: erlang_wasm's cases, resources shared between interfaces |
    | `wasmtime_runner_SUITE` | erlang_wasm's WASI runners and component calls, output sinks, `random`, worker and cache limits |
    | `wasmtime_grant_SUITE` | network grants, HTTP rules and limits, `initial_cwd`, component limits |
    | `wasmtime_serve_SUITE` | `run_serve`, WASI 0.2 and 0.3 handlers, streamed responses |

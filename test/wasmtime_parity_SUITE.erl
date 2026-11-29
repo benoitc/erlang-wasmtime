@@ -240,7 +240,7 @@ manifest() ->
         {wasi_http_h1, [{request, 2}], {deferred, "built-in HTTP client"}},
         {wasi_http_h2, [{request, 2}], {deferred, "HTTP/2"}},
         {wasi_http, [{http, 1}], {deferred, "WASI import maps"}},
-        {wasi_nn, [{imports, 1}], {phase, 7, wasmtime_wasi_nn}},
+        {wasi_nn, [{check_tensor, 1}, {close_resource, 1}, {imports, 1}], {here, wasmtime_wasi_nn}},
         {wasm_instance_worker,
             [{call, 3}, {call, 4}, {info, 1}, {start_link, 1}, {start_link, 2}, {stop, 1}],
             {here, wasmtime_instance_worker}},
@@ -339,8 +339,6 @@ internal(wasi_preview3) ->
     [{host_remake, 1}, {snapshot_hooks, 0}];
 internal(wasi_http) ->
     all_but([{http, 1}]);
-internal(wasi_nn) ->
-    [{check_tensor, 1}, {close_resource, 1}];
 internal(wasi_http_listener) ->
     [{serve_request, 6}];
 internal(wasm_script_worker) ->

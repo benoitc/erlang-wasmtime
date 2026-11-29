@@ -283,6 +283,10 @@ worker thread, the same queue, host calls through `host_exchange`,
   so it only ever runs inside a request. The table of host objects is
   Erlang's (`wasmtime_component`, the serving process's dictionary).
 
+A resource an interface `use`s from another has one type in the component,
+so the linker gives it the same host type and the same drop in both
+(`add_host_resource`); two types would not link.
+
 Rules for `nif_cvalues.c`, which a change must keep:
 
 - The C API converts values with `unwrap()` on UTF-8 and `char`: a bad one

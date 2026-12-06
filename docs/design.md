@@ -426,6 +426,23 @@ The peer is not trusted. Rules a change must keep (RFC 9112, RFC 9110, RFC
   fields are dropped, and the body is held to a declared length.
 - A response cut after its head ends in a reset, never a clean close.
 
+## Node memory budget
+
+`nif_budget.c` counts, in one atomic, the bytes every store's linear memories
+hold, GC heaps included. The patched library asks it before each growth, the
+first allocation of a memory too, on the thread running the store.
+
+- A growth is added with a compare and swap against the limit, so concurrent
+  growth cannot pass it together.
+- A store gives back what it was granted when it is deleted, never earlier: a
+  growth that failed after being granted is given back through the library's
+  failure callback, and one refused by `memory_limit`, the memory's type or
+  Wasmtime's own limits was never granted.
+- A failed instantiation gives its bytes back before the caller hears of it,
+  and frees its store on the instance thread.
+- There is no limit unless one is set: erlang_wasm's default of 16384 pages
+  would refuse work this library runs today.
+
 ## Engines and precompiled modules
 
 One engine per distinct compile option set, in a registry keyed by

@@ -43,6 +43,7 @@ static void req_done(instance_t *inst, req_t *req) {
 void *worker_main(void *arg) {
   instance_t *inst = arg;
   pthread_mutex_lock(&inst->mu);
+  int failed_instantiate = 0;
   while (!inst->queue.stopping) {
     if (!inst->queue.head) {
       pthread_cond_wait(&inst->cv, &inst->mu);
@@ -85,9 +86,12 @@ void *worker_main(void *arg) {
       inst->wasm.cancel = NULL;
     }
 #endif
+    failed_instantiate = req->kind == REQ_INSTANTIATE && !inst->wasm.instantiated;
+    /* nothing will run in its store: its pages are free once the caller
+     * hears of it */
+    if (failed_instantiate) budget_release(inst);
     if (!req->cancelled) send_result(inst, req, out, result);
     enif_free_env(out);
-    int failed_instantiate = req->kind == REQ_INSTANTIATE && !inst->wasm.instantiated;
     req_done(inst, req);
     if (failed_instantiate) inst->queue.stopping = 1;
   }
@@ -112,7 +116,9 @@ void *worker_main(void *arg) {
   inst->queue.destroy = NULL;
   inst->queue.exited = 1;
   wasmtime_store_t *store = NULL;
-  if (destroy) {
+  /* so does a failed instantiation, which no one can use */
+  int free_store = destroy || failed_instantiate;
+  if (free_store) {
     store = inst->wasm.store;
     inst->wasm.instantiated = 0;
     inst->wasm.has_memory = 0;
@@ -120,10 +126,13 @@ void *worker_main(void *arg) {
     inst->wasm.ctx = NULL;
   }
 #ifdef WASMTIME_FEATURE_COMPONENT_MODEL
-  if (destroy) resources_free(inst);
+  if (free_store) resources_free(inst);
 #endif
   pthread_mutex_unlock(&inst->mu);
-  if (store) wasmtime_store_delete(store);
+  if (store) {
+    wasmtime_store_delete(store);
+    budget_release(inst);
+  }
   if (destroy) {
     ErlNifEnv *out = enif_alloc_env();
     send_result(inst, destroy, out, atom_ok);
@@ -164,7 +173,10 @@ void instance_dtor(ErlNifEnv *env, void *obj) {
 #ifdef WASMTIME_FEATURE_COMPONENT_MODEL
   resources_free(inst);
 #endif
-  if (inst->wasm.store) wasmtime_store_delete(inst->wasm.store);
+  if (inst->wasm.store) {
+    wasmtime_store_delete(inst->wasm.store);
+    budget_release(inst);
+  }
   if (inst->wasm.owns_entry) linker_entry_free(inst->wasm.entry);
   if (inst->host.reply_env) enif_free_env(inst->host.reply_env);
   if (inst->ref_env) enif_free_env(inst->ref_env);

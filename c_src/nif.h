@@ -187,6 +187,13 @@ wasmtime_component_linker_add_wasi_http_p3(wasmtime_component_linker_t *linker);
 #define NIF_HAVE_ASYNC_API 0
 #endif
 
+/* The memory hook of this project's patches: weak, so an unpatched library
+ * links and has no node budget (budget_available()). */
+__attribute__((weak)) void
+wasmtime_store_memory_hook(wasmtime_store_t *store,
+                           bool (*growing)(void *data, size_t current, size_t desired),
+                           void (*failed)(void *data, size_t bytes), void *data);
+
 #define EPOCH_TICK_NS (10 * 1000 * 1000) /* 10 ms */
 /* Fuel for instantiating a metered module when none is given, beside the
  * unit per byte of memory (nif_instantiate.c, give_init_fuel). */
@@ -384,6 +391,8 @@ typedef struct instance {
     int owns_entry;        /* the module's cache was full */
     int component;         /* a component instance: cinst, not instance */
     int cancelled;         /* an async operation was dropped: no more guest code */
+    uint64_t charged;      /* bytes of the node budget the store holds */
+    int over_budget;       /* a growth was refused for the node budget */
     /* bytes the result streams and futures of one call may bring in, -1:
      * unlimited (nif_component.c) */
     ErlNifSInt64 stream_limit;
@@ -558,6 +567,11 @@ int wasi3_available(void);
 int serve_available(void);
 int streams_available(void);
 int channels_available(void);
+int budget_available(void);
+void budget_attach(instance_t *inst);
+void budget_release(instance_t *inst);
+ERL_NIF_TERM nif_set_page_limit(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
+ERL_NIF_TERM nif_page_usage(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
 int host_streams_available(void);
 int transport_available(void);
 int set_transport(instance_t *inst, const ErlNifPid *target);

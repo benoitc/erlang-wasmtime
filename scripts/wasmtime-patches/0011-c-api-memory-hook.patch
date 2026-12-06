@@ -1,0 +1,183 @@
+diff --git a/crates/c-api/include/wasmtime/store.h b/crates/c-api/include/wasmtime/store.h
+index da11a4a..d612458 100644
+--- a/crates/c-api/include/wasmtime/store.h
++++ b/crates/c-api/include/wasmtime/store.h
+@@ -114,6 +114,33 @@ WASM_API_EXTERN void wasmtime_store_limiter(wasmtime_store_t *store,
+                                             int64_t instances, int64_t tables,
+                                             int64_t memories);
+ 
++/// \brief Memory growth can be approved or refused by the embedder.
++#define WASMTIME_HAS_MEMORY_HOOK 1
++
++/**
++ * \brief Asked before a linear memory of the store takes `desired` bytes
++ * instead of `current`, the first allocation included (`current` 0). False
++ * refuses: `memory.grow` returns -1, and an instantiation fails.
++ *
++ * Called on the thread running the store.
++ */
++typedef bool (*wasmtime_memory_growing_callback_t)(void *data, size_t current,
++                                                   size_t desired);
++/// \brief `bytes` approved last were not taken after all.
++typedef void (*wasmtime_memory_grow_failed_callback_t)(void *data,
++                                                       size_t bytes);
++
++/**
++ * \brief Has the callbacks decide each growth, beside
++ * #wasmtime_store_limiter, whose limits are checked first.
++ *
++ * What the store's memories hold is given back when the store is deleted: the
++ * embedder counts what it approved.
++ */
++WASM_API_EXTERN void wasmtime_store_memory_hook(
++    wasmtime_store_t *store, wasmtime_memory_growing_callback_t growing,
++    wasmtime_memory_grow_failed_callback_t failed, void *data);
++
+ /**
+  * \brief Deletes a store.
+  */
+diff --git a/crates/c-api/src/store.rs b/crates/c-api/src/store.rs
+index ddfbe0e..8380cf9 100644
+--- a/crates/c-api/src/store.rs
++++ b/crates/c-api/src/store.rs
+@@ -3,8 +3,8 @@ use std::cell::UnsafeCell;
+ use std::ffi::c_void;
+ use std::sync::Arc;
+ use wasmtime::{
+-    AsContext, AsContextMut, Caller, Store, StoreContext, StoreContextMut, StoreLimits,
+-    StoreLimitsBuilder, UpdateDeadline, Val,
++    AsContext, AsContextMut, Caller, Error, ResourceLimiter, Result, Store, StoreContext,
++    StoreContextMut, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val,
+ };
+ 
+ // Store-related type aliases for `wasm.h` APIs. Not for use with `wasmtime.h`
+@@ -99,6 +99,112 @@ pub struct WasmtimeStoreData {
+ 
+     /// Limits for the store.
+     pub store_limits: StoreLimits,
++    /// The embedder's say over linear memory, beside `store_limits`.
++    memory_hook: Option<MemoryHook>,
++}
++
++/// Asked before a linear memory takes more bytes.
++pub type wasmtime_memory_growing_callback_t =
++    extern "C" fn(data: *mut c_void, current: usize, desired: usize) -> bool;
++/// Told that bytes it approved were not taken after all.
++pub type wasmtime_memory_grow_failed_callback_t = extern "C" fn(data: *mut c_void, bytes: usize);
++
++struct MemoryHook {
++    growing: wasmtime_memory_growing_callback_t,
++    failed: wasmtime_memory_grow_failed_callback_t,
++    data: *mut c_void,
++    /// What the last approval added, until a failure gives it back.
++    pending: usize,
++}
++
++// SAFETY: as `ForeignData`, the embedder promises the pointer and callbacks
++// may be used from the threads it uses the store on.
++unsafe impl Send for MemoryHook {}
++unsafe impl Sync for MemoryHook {}
++
++impl ResourceLimiter for WasmtimeStoreData {
++    fn memory_growing(
++        &mut self,
++        current: usize,
++        desired: usize,
++        maximum: Option<usize>,
++    ) -> Result<bool> {
++        if !self
++            .store_limits
++            .memory_growing(current, desired, maximum)?
++        {
++            return Ok(false);
++        }
++        if let Some(hook) = &mut self.memory_hook {
++            hook.pending = 0;
++            if !(hook.growing)(hook.data, current, desired) {
++                return Ok(false);
++            }
++            hook.pending = desired.saturating_sub(current);
++        }
++        Ok(true)
++    }
++
++    fn memory_grow_failed(&mut self, error: Error) -> Result<()> {
++        if let Some(hook) = &mut self.memory_hook {
++            // A growth past what the memory's type can represent fails without
++            // having been asked about: nothing of it was approved.
++            if !format!("{error}").contains("memory type's limits") {
++                let bytes = std::mem::take(&mut hook.pending);
++                if bytes > 0 {
++                    (hook.failed)(hook.data, bytes);
++                }
++            }
++        }
++        self.store_limits.memory_grow_failed(error)
++    }
++
++    fn table_growing(
++        &mut self,
++        current: usize,
++        desired: usize,
++        maximum: Option<usize>,
++    ) -> Result<bool> {
++        self.store_limits.table_growing(current, desired, maximum)
++    }
++
++    fn table_grow_failed(&mut self, error: Error) -> Result<()> {
++        self.store_limits.table_grow_failed(error)
++    }
++
++    fn instances(&self) -> usize {
++        self.store_limits.instances()
++    }
++
++    fn tables(&self) -> usize {
++        self.store_limits.tables()
++    }
++
++    fn memories(&self) -> usize {
++        self.store_limits.memories()
++    }
++}
++
++fn limit(store: &mut wasmtime_store_t) {
++    store.store.limiter(|data| data);
++}
++
++/// Has `growing` approve every growth of the store's linear memories, the
++/// first allocation of each included.
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_store_memory_hook(
++    store: &mut wasmtime_store_t,
++    growing: wasmtime_memory_growing_callback_t,
++    failed: wasmtime_memory_grow_failed_callback_t,
++    data: *mut c_void,
++) {
++    store.store.data_mut().memory_hook = Some(MemoryHook {
++        growing,
++        failed,
++        data,
++        pending: 0,
++    });
++    limit(store);
+ }
+ 
+ #[cfg(all(feature = "component-model", feature = "wasi"))]
+@@ -142,6 +248,7 @@ pub extern "C" fn wasmtime_store_new(
+                 hostcall_val_storage: Vec::new(),
+                 wasm_val_storage: Vec::new(),
+                 store_limits: StoreLimits::default(),
++                memory_hook: None,
+             },
+         ),
+     })
+@@ -219,7 +326,7 @@ pub extern "C" fn wasmtime_store_limiter(
+         limiter = limiter.memories(memories as usize);
+     }
+     store.store.data_mut().store_limits = limiter.build();
+-    store.store.limiter(|data| &mut data.store_limits);
++    limit(store);
+ }
+ 
+ #[unsafe(no_mangle)]

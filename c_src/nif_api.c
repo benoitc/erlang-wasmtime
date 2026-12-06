@@ -759,7 +759,7 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
 #else
   ERL_NIF_TERM http = atom_false;
 #endif
-  ERL_NIF_TERM keys[14] = {atom_compiler,
+  ERL_NIF_TERM keys[15] = {atom_compiler,
                            atom_wat,
                            atom_wasi,
                            mk_atom(env, "components"),
@@ -772,8 +772,9 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
                            mk_atom(env, "wasi_http_transport"),
                            mk_atom(env, "component_streams"),
                            mk_atom(env, "component_live_streams"),
-                           mk_atom(env, "component_host_streams")};
-  ERL_NIF_TERM vals[14] = {NIF_HAVE_COMPILER ? atom_true : atom_false,
+                           mk_atom(env, "component_host_streams"),
+                           mk_atom(env, "memory_budget")};
+  ERL_NIF_TERM vals[15] = {NIF_HAVE_COMPILER ? atom_true : atom_false,
                            NIF_HAVE_WAT ? atom_true : atom_false,
                            NIF_HAVE_WASI ? atom_true : atom_false,
                            components,
@@ -786,9 +787,10 @@ static ERL_NIF_TERM nif_features(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
                            transport_available() ? atom_true : atom_false,
                            streams_available() ? atom_true : atom_false,
                            channels_available() ? atom_true : atom_false,
-                           host_streams_available() ? atom_true : atom_false};
+                           host_streams_available() ? atom_true : atom_false,
+                           budget_available() ? atom_true : atom_false};
   ERL_NIF_TERM map;
-  enif_make_map_from_arrays(env, keys, vals, 14, &map);
+  enif_make_map_from_arrays(env, keys, vals, 15, &map);
   return map;
 }
 
@@ -956,6 +958,8 @@ static ErlNifFunc funcs[] = {
     {"preinit_global", 2, nif_preinit_global, 0},
     {"preinit_table", 2, nif_preinit_table, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"features", 0, nif_features, 0},
+    {"set_page_limit", 1, nif_set_page_limit, 0},
+    {"page_usage", 0, nif_page_usage, 0},
     {"version", 0, nif_version, 0},
 };
 

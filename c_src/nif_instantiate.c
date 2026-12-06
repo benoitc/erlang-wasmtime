@@ -349,6 +349,7 @@ static void configure_store(instance_t *inst, const opts_t *o) {
   inst->wasm.ctx = wasmtime_store_context(inst->wasm.store);
   wasmtime_store_limiter(inst->wasm.store, o->memory_limit, o->max_table_elements, o->max_instances,
                          o->max_tables, -1);
+  budget_attach(inst);
   wasmtime_store_epoch_deadline_callback(inst->wasm.store, epoch_callback, inst, NULL);
   wasmtime_context_set_epoch_deadline(inst->wasm.ctx, 1);
 }

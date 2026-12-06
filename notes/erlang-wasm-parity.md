@@ -20,7 +20,7 @@ function neither lists. Update both together.
 | `wasm:encode/1` (0.13.0) | none | refused; `wat2wasm/1` for text |
 | `wasm_error` | `wasmtime_error` | done |
 | `wasm_limits` | `wasmtime_limits` | done |
-| `wasm_engine`: `page_limit/0`, `set_page_limit/1`, `pages_in_use/0`, `stats/0` | `wasmtime_engine` | phase 7, spike |
+| `wasm_engine`: `page_limit/0`, `set_page_limit/1`, `pages_in_use/0`, `stats/0` | `wasmtime_engine` | done; no limit unless set |
 | `wasm_component`: `host_*` | `wasmtime_component` | done |
 | `wasm_component`: `decode`, `prepare`, `instantiate`, `call`, `call_async`, `destroy`, `exports`, `drop_resource`, `import_fun` | `wasmtime_component` | done |
 | `wasm_component`: `start_async`, `pump` | `wasmtime_component` | done; `pump` counts the ends waited on, not the tasks |

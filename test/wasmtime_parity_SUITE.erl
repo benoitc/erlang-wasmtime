@@ -153,7 +153,7 @@ manifest() ->
         {wasm_limits, [{default, 0}, {merge, 2}, {trusted, 0}, {untrusted, 0}, {validate, 1}],
             {here, wasmtime_limits}},
         {wasm_engine, [{page_limit, 0}, {pages_in_use, 0}, {set_page_limit, 1}, {stats, 0}],
-            {phase, 7, wasmtime_engine}},
+            {here, wasmtime_engine}},
         {wasm_component,
             [
                 {host_drop, 1},

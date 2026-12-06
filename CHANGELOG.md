@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Core modules can now run multiple cooperative call stacks on one instance
+  with `start_fiber/3,4`, `resume_fiber/3,4` and `drop_fiber/2`. A host
+  function returns `{suspend, Payload}` to park the current fiber and hand
+  control back to Erlang while leaving the store idle for memory access or
+  another fiber. Bounded by `max_fibers` (default 128).
 - `wasmtime:custom_sections/1` and `wasmtime_component:custom_sections/1` read
   top-level custom sections from `.wasm` bytes or cached modules without
   instantiating them. `wasmtime:import_types/1` reports the signatures of a

@@ -11,6 +11,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | WebAssembly proposals | Wasmtime 51 defaults, verified by compiling probe modules: bulk memory, wide arithmetic, reference types, multi-value, SIMD, relaxed SIMD, tail calls, extended const, multi-memory, memory64, exceptions, GC and typed function references, and atomic instructions on ordinary memories; no threads (see "Deferred") |
 | Instantiate with host imports | yes, host functions and ordinary memories (`wasmtime_memory`); an import you give wins over the WASI function of the same name; `instantiate/3` takes the import map as erlang_wasm does, `instantiate/2` the import map or the options |
 | Call exports | yes, `i32`, `i64`, `f32`, `f64`, `v128` values |
+| Cooperative core fibers | `start_fiber/3,4`, `resume_fiber/3,4`, `drop_fiber/2`: run multiple core call stacks cooperatively on one store; a host function returns `{suspend, Payload}` to park the fiber; bounded by `max_fibers` (default 128); libraries with this project's patches (`features/0`, `core_fibers`) |
 | Traps | erlang_wasm's kinds, `class => trap` or `exhaustion` (fuel, call stack) |
 | Interruption | `timeout` option and `interrupt/1`, epoch based: the epoch is bumped as they fire, so the guest stops at its next loop back-edge or call |
 | Memory cap | `memory_limit`, default 256 MB, enforced by the store limiter |
@@ -107,6 +108,7 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | Reusing a `wasmtime_memory` handle in a second instance; instantiating a module with a shared memory | `link`, `unsupported` |
 | Importing a `wasmtime_memory` handle after `free/1` | `link`, `gone` |
 | An instantiation past the node's page limit; `set_page_limit/1` on a library without `memory_budget` | `exhaustion`, `page_limit` (a later growth answers -1 to the guest); `link`, `unavailable` |
+| Starting more core fibers than `max_fibers`; an unknown, finished or foreign fiber; `start_fiber` on a component, with reference types, or on a library without `core_fibers` | `exhaustion`, `fiber_limit`; `link`, `bad_fiber`, `unsupported`, `unsupported_type` or `unavailable` |
 | A component using a thread built-in, such as `thread.index` | `invalid`, `invalid_module` |
 | A module needing more memory, tables or instances than allowed | `exhaustion`, `memory_limit`, `table_limit` or `instance_limit` |
 | `exnref` in a call or host signature, or `v128` and references in one signature | `link`, `unsupported_type` |

@@ -115,7 +115,7 @@ scripts/build-component-fixtures.sh              # rebuild test components from 
 
 **Values (C):** `nif_values.c` (numbers, v128, references), `nif_refs.c` (the `ref()` resource, GC objects), `nif_cvalues.c` (component values, the resource table)
 
-**Mechanisms (C):** `nif_host.c` (host functions), `nif_stream.c` (inbox, streamed stdio, the `erlang` imports), `nif_component.c` (components, WASI 0.2), `nif_channel.c` (streams and futures read as they are written), `nif_budget.c` (the node memory budget), `nif_net.c` (network grants, host limits), `nif_http.c` (HTTP to and from a component), `nif_clock.c` (`clocks => monotonic` for preview 1), `nif_preinit.c` (what a snapshot reads), `nif_engine.c` (engines, the pooling allocator, the shim)
+**Mechanisms (C):** `nif_host.c` (host functions), `nif_fiber.c` (cooperative core fibers), `nif_stream.c` (inbox, streamed stdio, the `erlang` imports), `nif_component.c` (components, WASI 0.2), `nif_channel.c` (streams and futures read as they are written), `nif_budget.c` (the node memory budget), `nif_net.c` (network grants, host limits), `nif_http.c` (HTTP to and from a component), `nif_clock.c` (`clocks => monotonic` for preview 1), `nif_preinit.c` (what a snapshot reads), `nif_engine.c` (engines, the pooling allocator, the shim)
 
 **Other (C):** `nif_api.c` (entry points not owned by another file, the function table, load and unload), `nif_atoms.c` (atoms and error terms), `nif_os.c` (OS calls kept apart from `nif.h`)
 

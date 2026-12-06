@@ -107,6 +107,15 @@ void *worker_main(void *arg) {
     req_done(inst, req);
   }
   inst->queue.tail = NULL;
+  /* No more calls can run; unwind any parked core fibers on this thread
+   * before exposing the store as exited or freeing it. */
+  if (inst->fiber.live) {
+    inst->queue.state = ST_RUNNING;
+    pthread_mutex_unlock(&inst->mu);
+    fibers_free(inst);
+    pthread_mutex_lock(&inst->mu);
+    inst->queue.state = ST_IDLE;
+  }
   /* destroy/1 frees the store now: a pooled instance gives its slot back
    * here. Otherwise the store lives until the last term referring to the
    * instance goes, because a ref may outlive its handle. Every
@@ -174,11 +183,14 @@ void instance_dtor(ErlNifEnv *env, void *obj) {
   resources_free(inst);
 #endif
   if (inst->wasm.store) {
+    fibers_free(inst);
     wasmtime_store_delete(inst->wasm.store);
     budget_release(inst);
   }
   if (inst->wasm.owns_entry) linker_entry_free(inst->wasm.entry);
   if (inst->host.reply_env) enif_free_env(inst->host.reply_env);
+  if (inst->fiber.yield_env) enif_free_env(inst->fiber.yield_env);
+  if (inst->fiber.reply_env) enif_free_env(inst->fiber.reply_env);
   if (inst->ref_env) enif_free_env(inst->ref_env);
   enif_free(inst->capture.buf[0].data);
   enif_free(inst->capture.buf[1].data);

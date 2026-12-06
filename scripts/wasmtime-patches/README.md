@@ -55,6 +55,10 @@ upstream made it unnecessary.
 - `0011-c-api-memory-hook.patch`: callbacks that approve each growth of a
   store's linear memories, beside the C API's fixed limits.
 
+- `0012-c-api-core-fibers.patch`: cooperative core-module fibers on a single
+  store, backed by Wasmtime's own `StoreFiber` (`wasmtime_fiber`), with
+  per-store fiber limits and clean unwind on drop.
+
 Wasmtime 51 continues the reset scan past a full result buffer itself, which
 a second patch did for 48.
 

@@ -80,6 +80,7 @@ The order the code enforces, with one file per step:
    | `wasmtime_SUITE` | behaviour that spans mechanisms: interruption, caller death, timeouts, error shapes |
    | `wasmtime_module_SUITE` | compile, validate, inspect, precompiled modules, engine options |
    | `wasmtime_call_SUITE` | values, traps and traces, fuel, async calls, globals and tables |
+   | `wasmtime_fiber_SUITE` | cooperative core fibers: suspend, resume, drop, limits, teardown |
    | `wasmtime_memory_SUITE` | linear memory access, store limits, instance lifetime |
    | `wasmtime_host_SUITE` | host functions, the `host` process |
    | `wasmtime_wasi_SUITE` | WASI arguments, environment, directories, stdio |

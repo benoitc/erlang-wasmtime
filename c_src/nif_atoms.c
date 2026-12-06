@@ -250,6 +250,7 @@ static const struct {
     /* this project's patch: a writer a host function left unresolved */
     {"the host dropped a future", "trap", "dropped_future",
      "the host closed a future without resolving it"},
+    {"store limit of fibers has been reached", "exhaustion", "fiber_limit", "fiber limit exceeded"},
 };
 
 /* "unknown import: `module::name` has not been defined" puts the two names

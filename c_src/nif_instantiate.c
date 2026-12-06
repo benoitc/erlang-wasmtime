@@ -292,6 +292,7 @@ typedef struct {
   ERL_NIF_TERM wasi;     /* none | map, see configure_wasi */
   ERL_NIF_TERM shim;     /* binary() | undefined: the precompiled stdin shim */
   ErlNifSInt64 memory_limit, max_tables, max_table_elements, max_instances; /* -1: unlimited */
+  ErlNifSInt64 max_fibers;                                                  /* -1: default */
   ERL_NIF_TERM fuel;                           /* integer() | infinity | undefined */
   ErlNifSInt64 resource_limit, transfer_limit; /* a component's, -1: Wasmtime's */
 } opts_t;
@@ -328,6 +329,9 @@ static ERL_NIF_TERM parse_options(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM
   for (int i = 0; i < 7; i++)
     if (!enif_get_map_value(env, map, limits[i].key, &v) || !enif_get_int64(env, v, limits[i].dst))
       return opt_error(out, limits[i].name);
+  if (!enif_get_map_value(env, map, mk_atom(env, "max_fibers"), &v) ||
+      !enif_get_int64(env, v, &o->max_fibers))
+    return opt_error(out, "max_fibers");
   if (!enif_get_map_value(env, map, atom_host_timeout, &v) ||
       !enif_get_uint(env, v, &inst->host.timeout_ms))
     return opt_error(out, "host_timeout");
@@ -353,6 +357,8 @@ static void configure_store(instance_t *inst, const opts_t *o) {
   inst->wasm.ctx = wasmtime_store_context(inst->wasm.store);
   wasmtime_store_limiter(inst->wasm.store, o->memory_limit, o->max_table_elements, o->max_instances,
                          o->max_tables, -1);
+  if (o->max_fibers >= 0 && fibers_available())
+    wasmtime_store_set_max_fibers(inst->wasm.ctx, (uint32_t)o->max_fibers);
   budget_attach(inst);
   wasmtime_store_epoch_deadline_callback(inst->wasm.store, epoch_callback, inst, NULL);
   wasmtime_context_set_epoch_deadline(inst->wasm.ctx, 1);

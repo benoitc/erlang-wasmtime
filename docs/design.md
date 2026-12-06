@@ -23,6 +23,7 @@ thread, but never from two at once.
 |---|---|
 | Add or change how a value crosses (numbers, v128, references) | `c_src/nif_values.c`, then `nif_refs.c` for GC objects |
 | Change when a call starts, ends, is interrupted or cancelled | `c_src/nif_instance.c` (queue, worker, destructors) and `nif_call.c` |
+| Change cooperative core fibers (`start_fiber`, `resume_fiber`, `drop_fiber`) | `c_src/nif_fiber.c`, `c_src/nif_host.c`, `scripts/wasmtime-patches/0012-*` |
 | Change what an instance is given at creation (options, WASI, imports) | `c_src/nif_instantiate.c` |
 | Change how host functions are served | `c_src/nif_host.c` and `run_host/4` in `src/wasmtime.erl` |
 | Change streams (stdin/stdout, the `erlang` imports) | `c_src/nif_stream.c` |
@@ -696,6 +697,30 @@ Decisions and their reasons:
 | Tables compared at snapshot time instead of an instruction scan | the scan needs a full code decoder; the comparison catches what matters for the snapshot |
 | No out-of-process mode | a pipe crossing per call and host call would cost more than the request budget, and a crash would still lose every instance in the port |
 
+## Cooperative core fibers
+
+`start_fiber/3,4`, `resume_fiber/3,4` and `drop_fiber/2` run core exports on
+Wasmtime's `StoreFiber` (`scripts/wasmtime-patches/0012-*`, `c_src/nif_fiber.c`).
+Only one fiber executes on the store's worker thread at a time. When a raw host
+function returns `{suspend, Payload}`, `host_exchange_ex` unlocks `inst->mu`
+and calls `wasmtime_core_fiber_suspend`, which saves `CallThreadState` TLS,
+`stack_limit`, `async_guard_range`, MPK and the executor into the suspended
+`StoreFiber` and returns control to the worker thread, leaving the store idle.
+
+Rules a change must keep:
+
+- `inst->mu` is unlocked before `wasmtime_core_fiber_suspend` and re-locked
+  after it returns, so memory access and fiber drop never deadlock.
+- Dropping a fiber (`drop_fiber/2`) or stopping an instance (`worker_main`
+  exit, `instance_dtor` and `Store::run_manual_drop_routines`) disposes every
+  suspended fiber by resuming it with an error; `host_outcome` returns an
+  uncatchable trap (`HOST_FIBER_ABORT`) without setting `host.failed` or
+  trapping the store, unwinding every Wasm and Rust frame cleanly before the
+  `FiberStack` is returned to the allocator.
+- Fiber entry points and suspending host callbacks use the raw ABI
+  (`wasmtime_val_raw_t`), avoiding `RootScope` LIFO interleaving across
+  suspended fibers.
+
 ## Numbers
 
 | Value | Where | Why | If you change it |
@@ -723,3 +748,4 @@ Decisions and their reasons:
 | 8 MiB HTTP body | `?DEFAULT_HTTP_BODY_LIMIT` in `wasmtime_wasi_config.erl` | erlang_wasm's bound on a request's body and a response's, so a guest meets the same one on both | the largest download or upload without `http_max_body_bytes` |
 | 256 MB memory limit | `DEFAULT_MEMORY_LIMIT` | a guest is isolated by default; growing past this traps | the memory a guest may claim |
 | 10 instances, 100 tables, 10 M elements | limits in `nif_options/3` | store limiter defaults matching Wasmtime's own | resource caps per store |
+| 128 fibers per store | `max_fibers_opt` in `src/wasmtime.erl`, `wasmtime_store_set_max_fibers` | each live fiber holds a 2 MB guard-paged native stack (lazily committed); the cap bounds virtual address space per instance | `fiber_limit` sooner or later |

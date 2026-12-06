@@ -23,7 +23,7 @@ to look up here, and `ctx.detail` holds Wasmtime's own words. Build problems sho
 | `module was compiled with concurrency support but it is not enabled for the host` | the `.cwasm` came from a tool with different engine defaults (the Wasmtime CLI, another embedding) | compile with this library's `serialize/1`, or the flags `scripts/precompile-shims.sh` uses |
 | `too_many_configurations` | more than 32 distinct compile option sets in this VM | reuse option sets; engines are never freed |
 | `unknown_import` (`ctx.module`, `ctx.name`) | an import the module needs is not in `imports` (or WASI was not granted) | check `imports/1`; give `wasi => #{}` for WASI programs |
-| `unsupported_import` | the module imports a memory, table or global | only function imports can come from Erlang |
+| `unsupported_import` | the module imports a table or global, or a component is given a core memory | only function and ordinary memory (`wasmtime_memory`) imports can come from Erlang |
 | `unsupported_type` | `exnref` in a signature, `v128` and references in one signature, or a value that cannot cross | split the function or keep the value inside the guest |
 
 ## Calls

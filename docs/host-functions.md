@@ -125,8 +125,9 @@ get `kind => reentrant`.
 - A host function is the guest asking Erlang and waiting for the answer. For
   the other direction, Erlang sending to a guest that keeps running, see
   [streams](streams.md).
-- Only function imports can be provided from Erlang. A memory, table or global
-  import fails instantiation with `kind => unsupported_import`.
+- Only function and ordinary memory (`wasmtime_memory`) imports can be provided
+  from Erlang. A table or global import fails instantiation with
+  `kind => unsupported_import`.
 - A host function can wait for the guest's own callback only by keeping the
   `funcref` it received and calling it with `call_ref/3` after the call
   returns: `call_ref` from inside the fun is refused as `reentrant`, like

@@ -567,6 +567,7 @@ nif_options_by_key(_) ->
     Id2 = erlang:unique_integer([positive]),
     Good = #{
         imports => [],
+        memories => [],
         wasi => none,
         memory_limit => -1,
         max_tables => 1,

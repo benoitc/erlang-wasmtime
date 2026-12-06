@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Core modules that import an ordinary linear memory can now be given one
+  created from Erlang with `wasmtime_memory:new/1,2,3`. Each memory binds to
+  one instance, respects store and node memory limits, and can be read and
+  written through the instance even when the module does not re-export it.
 - You can cap the memory all instances on the node hold together, with
   `wasmtime_engine`, as on erlang_wasm. There is no cap unless you set one.
 - A module with a shared memory is now refused with `kind => unsupported`.

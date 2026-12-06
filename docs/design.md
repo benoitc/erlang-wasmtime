@@ -70,7 +70,7 @@ flowchart LR
 | Object | Kept alive by | Destructor runs on | Destructor may |
 |---|---|---|---|
 | `module_res_t` | Erlang terms, every instance made from it | a scheduler | delete the Wasmtime module and its linker entries (no instance can be using them: each holds the module) |
-| `linker_entry_t` | its module, or one instance when the module's cache is full (`owns_entry`) | `module_dtor` or `instance_dtor` | free the linker, the InstancePre and the host function table |
+| `linker_entry_t` | its module, or one instance when the module's cache is full or store-owned memories are imported (`owns_entry`) | `module_dtor` or `instance_dtor` | free the linker, the InstancePre (when shared) and the host function table |
 | `engine_t` | the registry (never freed until unload) | unload | delete the engine |
 | `handle_t` | Erlang terms | a scheduler | set `stopping`, interrupt the running request, release its instance reference. Never wait for the thread. |
 | `instance_t` | the handle, the worker thread, every `ref_t` | whichever drops the last reference | free everything: the thread has exited (it releases its reference as its last act), so nothing else can touch the store |

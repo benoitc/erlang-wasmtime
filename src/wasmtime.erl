@@ -389,7 +389,7 @@ A value type, spelled as erlang_wasm does. A reference to a concrete
     | v128
     | {ref, null | nonull, atom()}.
 
--type imports() :: #{{binary(), binary()} => host_fun() | extern()}.
+-type imports() :: #{{binary(), binary()} => host_fun() | extern() | wasmtime_memory:mem()}.
 
 -type options() :: #{
     imports => imports(),
@@ -942,9 +942,10 @@ instantiate(Mod, Imports0, Opts0) when is_map(Imports0), is_map(Opts0) ->
         Imports = root_imports(Mod, Imports1),
         ok ?= check_options(Opts),
         ok ?= check_component_limits(module_kind(Mod), Opts),
-        {ok, Linked} ?= link_externs(Mod, Imports),
+        {ok, FuncImports, MemImports} ?= split_memories(Mod, Imports),
+        {ok, Linked} ?= link_externs(Mod, FuncImports),
         ok ?= check_imports(Linked),
-        maybe_snapshotable(Mod, Linked, page_limit(Opts))
+        instantiate_with_memories(Mod, Linked, MemImports, page_limit(Opts))
     end.
 
 %% erlang_wasm's `profile` picks its compile tier. There is one tier here, so
@@ -1034,6 +1035,68 @@ check_imports(Imports) ->
             wasmtime_error:new(link, bad_import, ~"import is not callable", #{name => Key})
     end.
 
+%% Host-provided memories (wasmtime_memory) are separated from callable imports.
+%% Only entries matching an import the module actually declares are kept, so an
+%% unused memory in a shared import map is left unclaimed.
+split_memories(Mod, Imports) ->
+    {Funcs, Mems} = maps:fold(
+        fun(Key, Val, {Fs, Ms}) ->
+            case wasmtime_memory:is_mem(Val) of
+                true -> {Fs, [{Key, Val} | Ms]};
+                false -> {Fs#{Key => Val}, Ms}
+            end
+        end,
+        {#{}, []},
+        Imports
+    ),
+    case {Mems, module_kind(Mod)} of
+        {[], _} ->
+            {ok, Funcs, []};
+        {_, component} ->
+            wasmtime_error:new(
+                link, unsupported_import, ~"components cannot import core memories", #{}
+            );
+        {_, module} ->
+            Declared = maps:from_list([{{M, N}, ok} || {M, N, _} <- imports(Mod)]),
+            Used = [{K, V} || {K, V} <- Mems, maps:is_key(K, Declared)],
+            {ok, Funcs, Used}
+    end.
+
+instantiate_with_memories(Mod, Funcs, [], Opts) ->
+    maybe_snapshotable(Mod, Funcs, [], Opts);
+instantiate_with_memories(Mod, Funcs, Mems, Opts) ->
+    case claim_memories(Mems, []) of
+        {ok, Claimed} ->
+            case maybe_snapshotable(Mod, Funcs, Mems, Opts) of
+                {ok, _} = Ok ->
+                    Ok;
+                {error, _} = Error ->
+                    unclaim_memories(Claimed),
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+claim_memories([], Acc) ->
+    {ok, Acc};
+claim_memories([{Key, Mem} | Rest], Acc) ->
+    case wasmtime_memory:claim(Mem) of
+        ok ->
+            claim_memories(Rest, [Mem | Acc]);
+        {error, already_claimed} ->
+            unclaim_memories(Acc),
+            wasmtime_error:new(
+                link, unsupported, ~"a memory cannot be shared between instances", #{name => Key}
+            );
+        {error, gone} ->
+            unclaim_memories(Acc),
+            wasmtime_error:new(link, gone, ~"memory has been freed", #{name => Key})
+    end.
+
+unclaim_memories(Mems) ->
+    lists:foreach(fun wasmtime_memory:unclaim/1, Mems).
+
 %% `max_memory_pages` is `memory_limit` in pages; an explicit byte limit wins.
 page_limit(#{memory_limit := _} = Opts) -> Opts;
 page_limit(#{max_memory_pages := infinity} = Opts) -> Opts#{memory_limit => unlimited};
@@ -1042,10 +1105,10 @@ page_limit(Opts) -> Opts.
 
 %% A snapshotable instance is made from the module's instrumented form,
 %% which exports its memories, globals and tables so they can be read back.
-maybe_snapshotable(Mod, Imports, #{snapshotable := true} = Opts) ->
+maybe_snapshotable(Mod, Imports, Mems, #{snapshotable := true} = Opts) ->
     maybe
         {ok, Prepared, Wasm, CompileOpts} ?= wasmtime_module_cache:prepared(Mod),
-        {ok, Inst} ?= do_instantiate(maps:get(module, Prepared), Imports, Opts),
+        {ok, Inst} ?= do_instantiate(maps:get(module, Prepared), Imports, Mems, Opts),
         {ok, Tables} ?= wasmtime_preinit:fingerprint(Inst, Prepared),
         Snap = #{
             prepared => Prepared,
@@ -1064,27 +1127,27 @@ maybe_snapshotable(Mod, Imports, #{snapshotable := true} = Opts) ->
         {error, _} = Error ->
             Error
     end;
-maybe_snapshotable(Mod, Imports, Opts) ->
-    do_instantiate(Mod, Imports, Opts).
+maybe_snapshotable(Mod, Imports, Mems, Opts) ->
+    do_instantiate(Mod, Imports, Mems, Opts).
 
 snapshot_error(Class, Kind, Msg) -> snapshot_error(Class, Kind, Msg, #{}).
 
 snapshot_error(Class, Kind, Msg, Ctx) -> wasmtime_error:new(Class, Kind, Msg, Ctx).
 
-do_instantiate(Mod, Imports, Opts) ->
+do_instantiate(Mod, Imports, Mems, Opts) ->
     maybe
         {ok, Wasi, #{imports := Replaced} = Extra} ?=
             wasmtime_wasi_config:options(maps:get(wasi, Opts, none), module_kind(Mod)),
         %% an import the caller gives wins over the one an option makes
-        do_instantiate(Mod, maps:merge(Replaced, Imports), Opts, Wasi, Extra)
+        do_instantiate(Mod, maps:merge(Replaced, Imports), Mems, Opts, Wasi, Extra)
     end.
 
-do_instantiate(Mod, Imports, Opts, Wasi, #{sinks := Sinks, transport := Transport}) ->
+do_instantiate(Mod, Imports, Mems, Opts, Wasi, #{sinks := Sinks, transport := Transport}) ->
     Ref = make_ref(),
     Id = erlang:unique_integer([positive, monotonic]),
     StreamPid = maps:get(stream, Opts, self()),
     true = is_pid(StreamPid),
-    NifOpts = (nif_options(Mod, Imports, Opts, Wasi))#{stream => stream_to(Sinks, StreamPid)},
+    NifOpts = (nif_options(Mod, Imports, Mems, Opts, Wasi))#{stream => stream_to(Sinks, StreamPid)},
     case wasmtime_nif:instantiate(Mod, NifOpts, Ref, Id) of
         {ok, Handle} ->
             Inst = #instance{
@@ -1126,7 +1189,7 @@ call_defaults(Opts) ->
     ).
 
 %% The map the NIF reads by key; see parse_options in c_src/nif_instantiate.c.
-nif_options(Mod, Imports, Opts, Wasi) ->
+nif_options(Mod, Imports, Mems, Opts, Wasi) ->
     HostTimeout =
         case maps:get(host_timeout, Opts, ?DEFAULT_HOST_TIMEOUT) of
             infinity -> 16#FFFFFFFF;
@@ -1138,6 +1201,7 @@ nif_options(Mod, Imports, Opts, Wasi) ->
     true = is_integer(InboxLimit) andalso InboxLimit > 0,
     #{
         imports => maps:keys(Imports),
+        memories => memory_specs(Mems),
         wasi => Wasi,
         memory_limit => limit(memory_limit, Opts, ?DEFAULT_MEMORY_LIMIT),
         max_tables => limit(max_tables, Opts, 100),
@@ -1153,6 +1217,13 @@ nif_options(Mod, Imports, Opts, Wasi) ->
         stream_limit => stream_limit(Opts),
         fuel => maps:get(fuel, Opts, undefined)
     }.
+
+memory_specs(Mems) ->
+    [memory_spec(M, N, Mem) || {{M, N}, Mem} <- Mems].
+
+memory_spec(M, N, Mem) ->
+    {Min, Max, Is64} = wasmtime_memory:spec(Mem),
+    {M, N, Min, Max, Is64}.
 
 %% A `stream` stdout or stderr reports itself a terminal through an
 %% fd_fdstat_get in front of WASI's, which forwards other fds through a small

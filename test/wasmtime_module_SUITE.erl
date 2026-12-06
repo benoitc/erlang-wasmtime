@@ -30,6 +30,8 @@
     engine_cap/1,
     validate_module/1,
     module_func_types/1,
+    module_import_types/1,
+    module_custom_sections/1,
     cache_shares_a_module/1,
     cache_claims_follow_the_process/1,
     cache_one_compile_for_concurrent_loads/1,
@@ -53,6 +55,8 @@ groups() ->
             module_import_kinds,
             module_export_kinds,
             module_func_types,
+            module_import_types,
+            module_custom_sections,
             module_reuse_across_processes,
             module_validation_rejects_bad_types,
             shared_memory_is_refused,
@@ -662,3 +666,79 @@ component_threads_are_refused(_) ->
     {error, #{class := invalid, kind := invalid_module}} =
         wasmtime:compile({wat, ~"(component (core func (canon thread.index)))"}),
     ok.
+
+module_import_types(_) ->
+    Wat =
+        ~"""
+        (module
+          (import "env" "memory" (memory 1))
+          (import "env" "g" (global i32))
+          (import "env" "add" (func (param i32 i64) (result i32)))
+          (import "wasi" "yield" (func)))
+        """,
+    Mod = compile(Wat),
+    Expected = #{
+        {~"env", ~"add"} => {[i32, i64], [i32]},
+        {~"wasi", ~"yield"} => {[], []}
+    },
+    {ok, Expected} = wasmtime:import_types(Mod),
+    {ok, Expected} = wasmtime:import_types({wat, Wat}),
+    {ok, Bin} = wasmtime:wat2wasm(Wat),
+    {ok, Expected} = wasmtime:import_types(Bin),
+    {error, #{class := malformed}} = wasmtime:import_types(<<"bad">>),
+    case wasmtime:features() of
+        #{components := true} ->
+            {ok, Comp} = wasmtime:compile({wat, ~"(component)"}),
+            {ok, #{}} = wasmtime:import_types(Comp);
+        _ ->
+            ok
+    end,
+    ok.
+
+module_custom_sections(_) ->
+    ok = started(),
+    %% Core module with two custom sections
+    CoreSec1 = custom_sec(~"unkernel.cmdline", ~"console=hvc0"),
+    CoreSec2 = custom_sec(~"unkernel.initrd", <<1, 2, 3, 4>>),
+    CoreBin = <<0, "asm", 1, 0, 0, 0, CoreSec1/binary, CoreSec2/binary>>,
+    Expected = [{~"unkernel.cmdline", ~"console=hvc0"}, {~"unkernel.initrd", <<1, 2, 3, 4>>}],
+    {ok, Expected} = wasmtime:custom_sections(CoreBin),
+    {ok, Loaded} = wasmtime:load(CoreBin),
+    {ok, Expected} = wasmtime:custom_sections(Loaded),
+    ok = wasmtime:unload(Loaded),
+    {ok, Uncached} = wasmtime:compile(CoreBin),
+    {error, #{class := invalid, kind := module_not_loaded}} = wasmtime:custom_sections(Uncached),
+    %% Component binary with a custom section
+    CompSec = custom_sec(~"producers", <<0>>),
+    CompBin = <<0, "asm", 16#0D, 0, 1, 0, CompSec/binary>>,
+    {ok, [{~"producers", <<0>>}]} = wasmtime:custom_sections(CompBin),
+    {ok, [{~"producers", <<0>>}]} = wasmtime_component:custom_sections(CompBin),
+    case wasmtime:features() of
+        #{components := true} ->
+            {ok, Prep} = wasmtime_component:prepare(CompBin),
+            {ok, [{~"producers", <<0>>}]} = wasmtime_component:custom_sections(Prep);
+        _ ->
+            ok
+    end,
+    %% Component reader refuses core modules
+    {error, #{class := malformed, kind := not_a_component}} =
+        wasmtime_component:custom_sections(CoreBin),
+    %% Error paths
+    {error, #{class := malformed, kind := not_wasm}} = wasmtime:custom_sections(<<"nope">>),
+    {error, #{class := malformed, kind := not_wasm}} =
+        wasmtime_component:custom_sections(<<"nope">>),
+    {error, #{class := malformed, kind := unknown_binary_version}} =
+        wasmtime:custom_sections(<<0, "asm", 99, 0, 0, 0>>),
+    {error, #{class := malformed, kind := truncated_section}} =
+        wasmtime:custom_sections(<<0, "asm", 1, 0, 0, 0, 0, 10, 1, 2>>),
+    BadUtf8 = custom_sec(<<16#FF, 16#FE>>, <<>>),
+    {error, #{class := malformed, kind := malformed_custom_section}} =
+        wasmtime:custom_sections(<<0, "asm", 1, 0, 0, 0, BadUtf8/binary>>),
+    TruncName = <<0, 2, 10, $a>>,
+    {error, #{class := malformed, kind := malformed_custom_section}} =
+        wasmtime:custom_sections(<<0, "asm", 1, 0, 0, 0, TruncName/binary>>),
+    ok.
+
+custom_sec(Name, Data) ->
+    Payload = <<(byte_size(Name)), Name/binary, Data/binary>>,
+    <<0, (byte_size(Payload)), Payload/binary>>.

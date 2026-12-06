@@ -45,7 +45,7 @@ cannot forge or read it.
 -export([host_limit/1]).
 -export([decode/1, prepare/1, instantiate/1, instantiate/2, instantiate/3]).
 -export([call/4, call_async/4, call_async/5, start_async/4, start_async/5, pump/2]).
--export([destroy/1, destroy/2, exports/1]).
+-export([destroy/1, destroy/2, exports/1, custom_sections/1]).
 -export([drop_resource/3, import_fun/2]).
 
 -export_type([prepared/0]).
@@ -245,6 +245,29 @@ exports(Inst) ->
         Name
      || Name := _ <- wasmtime:exports(Inst), binary:match(Name, ~"#") =:= nomatch
     ]).
+
+-doc """
+Top-level custom sections of a component, in binary order, as `{Name, Payload}`,
+matching erlang_wasm's `wasm_component:custom_sections/1`.
+
+Accepts raw component bytes or a `t:prepared/0` handle from `prepare/1` /
+`decode/1` (when the module cache is running).
+""".
+-spec custom_sections(binary() | prepared()) ->
+    {ok, [{binary(), binary()}]} | wasmtime:error().
+custom_sections(Bytes) when is_binary(Bytes) ->
+    wasmtime_preinit:component_custom_sections(Bytes);
+custom_sections({prepared, Mod}) ->
+    case wasmtime_module_cache:source(Mod) of
+        {ok, Bytes, _Opts} ->
+            wasmtime_preinit:component_custom_sections(Bytes);
+        error ->
+            wasmtime_error:new(
+                invalid,
+                module_not_loaded,
+                ~"custom sections require bytes or a cached component"
+            )
+    end.
 
 -doc #{equiv => wasmtime:drop_resource(Inst, DtorExport, Handle)}.
 -spec drop_resource(wasmtime:instance(), iodata(), non_neg_integer()) -> ok | wasmtime:error().

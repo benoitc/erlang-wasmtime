@@ -9,13 +9,13 @@ feature is missing the runtime says so with an error; it does not approximate.
 |---|---|
 | Compile from binary or `.wat` text | yes, dirty CPU scheduler |
 | WebAssembly proposals | Wasmtime 51 defaults, verified by compiling probe modules: bulk memory, wide arithmetic, reference types, multi-value, SIMD, relaxed SIMD, tail calls, extended const, multi-memory, memory64, exceptions, GC and typed function references, and atomic instructions on ordinary memories; no threads (see "Deferred") |
-| Instantiate with host functions | yes, function imports only; an import you give wins over the WASI function of the same name; `instantiate/3` takes the import map as erlang_wasm does, `instantiate/2` the import map or the options |
+| Instantiate with host imports | yes, host functions and ordinary memories (`wasmtime_memory`); an import you give wins over the WASI function of the same name; `instantiate/3` takes the import map as erlang_wasm does, `instantiate/2` the import map or the options |
 | Call exports | yes, `i32`, `i64`, `f32`, `f64`, `v128` values |
 | Traps | erlang_wasm's kinds, `class => trap` or `exhaustion` (fuel, call stack) |
 | Interruption | `timeout` option and `interrupt/1`, epoch based: the epoch is bumped as they fire, so the guest stops at its next loop back-edge or call |
 | Memory cap | `memory_limit`, default 256 MB, enforced by the store limiter |
 | Table, element and instance caps | `max_tables`, `max_table_elements`, `max_instances` |
-| Memory access from Erlang | `read_memory/3,4`, `write_memory/3,4`, `memory_size/1,2`: the export named `memory` (or the first exported memory) by default, any exported memory by name |
+| Memory access from Erlang | `read_memory/3,4`, `write_memory/3,4`, `memory_size/1,2`: the export named `memory` (or the first exported memory, or an imported memory when none is exported) by default, any exported memory by name |
 | Precompiled modules | `serialize/1` and `deserialize/1`, Wasmtime's `.cwasm` form; `deserialize_file/1,2` maps the file; see [precompiled](precompiled.md) |
 | Pre-initialization | `preinit/3`: run init exports once, get a module starting in their state (memories, mutable globals); init calls as a list or a fun; `remove_exports`; see [preinit](preinit.md) |
 | Pooling allocator | `allocator => pooling` with `instances`, `max_memory`, `keep_resident`; copy-on-write memory images |
@@ -101,9 +101,10 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | A precompiled module from another Wasmtime, CPU or option set | `link`, `incompatible_module` |
 | Import the module needs and was not given | `link`, `unknown_import` |
 | Import of another type | `link`, `incompatible_import_type` |
-| An import map value that is no fun and no `{Module, Function}` | `link`, `bad_import` |
-| Non-function import from Erlang | `link`, `unsupported_import` |
-| Instantiating a module with a shared memory | `link`, `unsupported` |
+| An import map value that is no fun, no `{Module, Function}` and no `wasmtime_memory` | `link`, `bad_import` |
+| Table or global import from Erlang, or a core memory on a component | `link`, `unsupported_import` |
+| Reusing a `wasmtime_memory` handle in a second instance; instantiating a module with a shared memory | `link`, `unsupported` |
+| Importing a `wasmtime_memory` handle after `free/1` | `link`, `gone` |
 | An instantiation past the node's page limit; `set_page_limit/1` on a library without `memory_budget` | `exhaustion`, `page_limit` (a later growth answers -1 to the guest); `link`, `unavailable` |
 | A component using a thread built-in, such as `thread.index` | `invalid`, `invalid_module` |
 | A module needing more memory, tables or instances than allowed | `exhaustion`, `memory_limit`, `table_limit` or `instance_limit` |

@@ -49,7 +49,8 @@ function neither lists. Update both together.
 | `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |
 | `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | done; cases about the journal, registered actions and a suspended reaper left out |
 | `wasm`: `precompile`, `preload`, `preload_app` (0.14) | `serialize`, `deserialize_file` | refused: Wasmtime has one tier |
-| `wasm_jit`, `wasm_code_cache`, `wasm_memory`, `wasm_snapshot_store` | none or other | compiled tier refused (Wasmtime has one tier); shared memories refused (an endless wait cannot be stopped) |
+| `wasm_memory`: `new/1`, `new/2`, `is_mem/1`, `is_shared/1`, `size_pages/1`, `size_bytes/1`, `free/1` | `wasmtime_memory` | done, ordinary single-instance memories only |
+| `wasm_jit`, `wasm_code_cache`, `wasm_snapshot_store` | none | compiled tier refused (Wasmtime has one tier) |
 
 ## Options
 

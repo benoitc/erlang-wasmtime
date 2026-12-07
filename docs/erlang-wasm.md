@@ -195,6 +195,7 @@ the runtime's application, `wasm` or `erlang_wasmtime`.
 | Saved snapshot files | its own format | its own format | save one per runtime |
 | `max_host_calls`, `max_heap_words` | on instances and workers | workers only | set them on a worker |
 | `max_depth` | enforced | refused | leave it out |
+| Host-created memories (`wasm_memory` / `wasmtime_memory`) | shareable across instances | bound to one store; second instance refused (`unsupported`) | create one memory per instance |
 | `{error, Reason}` from a host function | not accepted | traps | answer `{trap, Reason}` |
 
 Only erlang_wasm has `wasm:encode/1`, the compiled tier and the `link`

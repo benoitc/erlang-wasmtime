@@ -12,6 +12,15 @@
     memory_first_export_used/1,
     memory_size_after_grow/1,
     memory_by_name/1,
+    imported_memory_basic/1,
+    imported_memory_host_call/1,
+    imported_memory_unbounded/1,
+    imported_memory_64/1,
+    imported_memory_incompatible/1,
+    imported_memory_limits/1,
+    imported_memory_single_owner_and_free/1,
+    imported_memory_shared_refused/1,
+    imported_memory_component_refused/1,
     limits_unlimited_memory/1,
     limits_table_elements/1,
     limits_bad_option/1,
@@ -34,7 +43,16 @@ groups() ->
             memory_size_after_grow
         ]},
         {memories, [parallel], [
-            memory_by_name
+            memory_by_name,
+            imported_memory_basic,
+            imported_memory_host_call,
+            imported_memory_unbounded,
+            imported_memory_64,
+            imported_memory_incompatible,
+            imported_memory_limits,
+            imported_memory_single_owner_and_free,
+            imported_memory_shared_refused,
+            imported_memory_component_refused
         ]},
         {limits, [parallel], [
             limits_unlimited_memory,
@@ -159,6 +177,198 @@ memory_by_name(_) ->
     {error, #{class := trap, kind := out_of_bounds_memory_access}} =
         wasmtime:read_memory(Inst, ~"memory", 131000, 1),
     ok.
+
+imported_memory_basic(_) ->
+    {ok, Mem} = wasmtime_memory:new(2, 4),
+    true = wasmtime_memory:is_mem(Mem),
+    false = wasmtime_memory:is_mem(not_a_mem),
+    false = wasmtime_memory:is_shared(Mem),
+    2 = wasmtime_memory:size_pages(Mem),
+    131072 = wasmtime_memory:size_bytes(Mem),
+    %% Module imports memory without re-exporting it.
+    Mod = compile(
+        ~"""
+        (module
+          (import "env" "memory" (memory 1 8))
+          (data (i32.const 0) "hello")
+          (func (export "load") (param i32) (result i32) (i32.load8_u (local.get 0)))
+          (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+          (func (export "size") (result i32) (memory.size)))
+        """
+    ),
+    {ok, Inst} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{}),
+    {ok, 2} = wasmtime:memory_size(Inst),
+    {ok, ~"hello"} = wasmtime:read_memory(Inst, 0, 5),
+    ok = wasmtime:write_memory(Inst, 16, <<42>>),
+    {ok, [42]} = wasmtime:call(Inst, ~"load", [16]),
+    %% Guest can grow up to host memory's max (4), not the import's max (8).
+    {ok, [2]} = wasmtime:call(Inst, ~"grow", [2]),
+    {ok, [-1]} = wasmtime:call(Inst, ~"grow", [1]),
+    {ok, [4]} = wasmtime:call(Inst, ~"size", []),
+    {ok, 4} = wasmtime:memory_size(Inst),
+    ok = wasmtime:destroy(Inst),
+    ok.
+
+imported_memory_host_call(_) ->
+    {ok, Mem} = wasmtime_memory:new(1, 2),
+    Mod = compile(
+        ~"""
+        (module
+          (import "env" "memory" (memory 1 2))
+          (import "env" "bump" (func $bump (param i32)))
+          (func (export "run")
+            (i32.store (i32.const 0) (i32.const 10))
+            (call $bump (i32.const 0)))
+          (func (export "get") (result i32) (i32.load (i32.const 0))))
+        """
+    ),
+    Bump = fun(Ctx, [Addr]) ->
+        {ok, <<V:32/little>>} = wasmtime:read_memory(Ctx, Addr, 4),
+        ok = wasmtime:write_memory(Ctx, Addr, <<(V + 7):32/little>>),
+        {ok, []}
+    end,
+    {ok, Inst} = wasmtime:instantiate(
+        Mod, #{{~"env", ~"memory"} => Mem, {~"env", ~"bump"} => Bump}, #{}
+    ),
+    {ok, []} = wasmtime:call(Inst, ~"run", []),
+    {ok, [17]} = wasmtime:call(Inst, ~"get", []),
+    ok.
+
+imported_memory_unbounded(_) ->
+    {ok, Mem} = wasmtime_memory:new(1),
+    Mod = compile(
+        ~"""
+        (module
+          (import "env" "memory" (memory 1))
+          (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0))))
+        """
+    ),
+    {ok, Inst} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}),
+    {ok, [1]} = wasmtime:call(Inst, ~"grow", [3]),
+    {ok, 4} = wasmtime:memory_size(Inst),
+    ok.
+
+imported_memory_64(_) ->
+    {ok, Mem} = wasmtime_memory:new(1, 2, #{index_type => i64}),
+    Mod = compile(
+        ~"""
+        (module
+          (import "env" "memory" (memory i64 1 4))
+          (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0))))
+        """
+    ),
+    {ok, Inst} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{}),
+    {ok, [1]} = wasmtime:call(Inst, ~"grow", [1]),
+    {ok, [-1]} = wasmtime:call(Inst, ~"grow", [1]),
+    {ok, 2} = wasmtime:memory_size(Inst),
+    ok.
+
+imported_memory_incompatible(_) ->
+    Mod = compile(~"(module (import \"env\" \"memory\" (memory 2 4)))"),
+    %% min too small; failure must leave Mem unclaimed
+    {ok, Small} = wasmtime_memory:new(1, 4),
+    {error, #{class := link, kind := incompatible_import_type}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Small}, #{}),
+    ModSmall = compile(~"(module (import \"env\" \"memory\" (memory 1 4)))"),
+    {ok, Inst} = wasmtime:instantiate(ModSmall, #{{~"env", ~"memory"} => Small}, #{}),
+    ok = wasmtime:destroy(Inst),
+    %% missing max when import requires one
+    {ok, Unbounded} = wasmtime_memory:new(2),
+    {error, #{class := link, kind := incompatible_import_type}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Unbounded}, #{}),
+    %% max larger than import's max
+    {ok, TooBigMax} = wasmtime_memory:new(2, 8),
+    {error, #{class := link, kind := incompatible_import_type}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => TooBigMax}, #{}),
+    %% i32 vs i64 mismatch
+    Mod64 = compile(~"(module (import \"env\" \"memory\" (memory i64 1 4)))"),
+    {ok, M32} = wasmtime_memory:new(1, 4),
+    {error, #{class := link, kind := incompatible_import_type}} =
+        wasmtime:instantiate(Mod64, #{{~"env", ~"memory"} => M32}, #{}),
+    %% memory passed for a function import
+    FuncMod = compile(~"(module (import \"env\" \"f\" (func)))"),
+    {error, #{class := link, kind := incompatible_import_type}} =
+        wasmtime:instantiate(FuncMod, #{{~"env", ~"f"} => M32}, #{}),
+    ok.
+
+imported_memory_limits(_) ->
+    {error, #{class := link, kind := invalid_limits}} = wasmtime_memory:new(-1),
+    {error, #{class := link, kind := invalid_limits}} = wasmtime_memory:new(5, 3),
+    {error, #{class := link, kind := invalid_limits}} = wasmtime_memory:new(65537),
+    {error, #{class := link, kind := invalid_limits}} = wasmtime_memory:new(1, 65537),
+    {error, #{class := link, kind := badarg}} =
+        wasmtime_memory:new(1, 2, #{index_type => i128}),
+    {error, #{class := link, kind := unsupported_option}} =
+        wasmtime_memory:new(1, 2, #{shared => true}),
+    %% store memory_limit and max_memory_pages bound imported memories too
+    Mod = compile(~"(module (import \"env\" \"memory\" (memory 1)))"),
+    {ok, Mem} = wasmtime_memory:new(4, 4),
+    {error, #{class := exhaustion, kind := memory_limit}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{memory_limit => 65536}),
+    {error, #{class := exhaustion, kind := memory_limit}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{max_memory_pages => 2}),
+    %% still unclaimed after failures
+    {ok, Inst} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{
+        max_memory_pages => 4
+    }),
+    ok = wasmtime:destroy(Inst),
+    ok.
+
+imported_memory_single_owner_and_free(_) ->
+    Mod = compile(~"(module (import \"env\" \"memory\" (memory 1 2)))"),
+    %% unused memory in a shared import map stays unclaimed
+    NoMemMod = compile(~"(module (func (export \"ok\") (result i32) i32.const 1))"),
+    {ok, Mem} = wasmtime_memory:new(1, 2),
+    {ok, Other} = wasmtime:instantiate(NoMemMod, #{{~"env", ~"memory"} => Mem}, #{}),
+    {ok, [1]} = wasmtime:call(Other, ~"ok", []),
+    %% bind to first instance
+    {ok, Inst} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{}),
+    %% second instance cannot share the same memory handle
+    {error, #{class := link, kind := unsupported}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{}),
+    %% free on a bound handle is a no-op
+    ok = wasmtime_memory:free(Mem),
+    {ok, 1} = wasmtime:memory_size(Inst),
+    ok = wasmtime:destroy(Inst),
+    %% same memory passed for two imports of one module is refused
+    TwoMemMod = compile(
+        ~"(module (import \"env\" \"a\" (memory 1)) (import \"env\" \"b\" (memory 1)))"
+    ),
+    {ok, M2} = wasmtime_memory:new(1, 2),
+    {error, #{class := link, kind := unsupported}} =
+        wasmtime:instantiate(TwoMemMod, #{{~"env", ~"a"} => M2, {~"env", ~"b"} => M2}, #{}),
+    %% unclaimed after failure, so still usable once
+    {ok, Inst2} = wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => M2}, #{}),
+    ok = wasmtime:destroy(Inst2),
+    %% freed memory cannot be instantiated
+    {ok, Freed} = wasmtime_memory:new(1, 2),
+    ok = wasmtime_memory:free(Freed),
+    ok = wasmtime_memory:free(Freed),
+    {error, #{class := link, kind := gone}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Freed}, #{}),
+    ok.
+
+imported_memory_shared_refused(_) ->
+    {ok, Mod} = wasmtime:compile(
+        {wat, ~"(module (import \"env\" \"memory\" (memory 1 2 shared)))"},
+        #{proposals => #{threads => true}}
+    ),
+    {ok, Mem} = wasmtime_memory:new(1, 2),
+    {error, #{class := link, kind := unsupported}} =
+        wasmtime:instantiate(Mod, #{{~"env", ~"memory"} => Mem}, #{}),
+    ok.
+
+imported_memory_component_refused(_) ->
+    case wasmtime:features() of
+        #{components := true} ->
+            {ok, Comp} = wasmtime:compile({wat, ~"(component)"}),
+            {ok, Mem} = wasmtime_memory:new(1, 2),
+            {error, #{class := link, kind := unsupported_import}} =
+                wasmtime:instantiate(Comp, #{{~"env", ~"memory"} => Mem}, #{}),
+            ok;
+        _ ->
+            {skip, "no component model"}
+    end.
 
 %% ---------------------------------------------------------- host process
 

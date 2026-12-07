@@ -287,9 +287,10 @@ done:
 /* What instantiate/2 passes, as nif_options/3 in wasmtime.erl builds it:
  * every key present, defaults already applied. */
 typedef struct {
-  ERL_NIF_TERM imports; /* [{Module, Name}]: the host functions to bind */
-  ERL_NIF_TERM wasi;    /* none | map, see configure_wasi */
-  ERL_NIF_TERM shim;    /* binary() | undefined: the precompiled stdin shim */
+  ERL_NIF_TERM imports;  /* [{Module, Name}]: the host functions to bind */
+  ERL_NIF_TERM memories; /* [{Module, Name, Min, Max, Is64}]: host-provided memories */
+  ERL_NIF_TERM wasi;     /* none | map, see configure_wasi */
+  ERL_NIF_TERM shim;     /* binary() | undefined: the precompiled stdin shim */
   ErlNifSInt64 memory_limit, max_tables, max_table_elements, max_instances; /* -1: unlimited */
   ERL_NIF_TERM fuel;                           /* integer() | infinity | undefined */
   ErlNifSInt64 resource_limit, transfer_limit; /* a component's, -1: Wasmtime's */
@@ -307,6 +308,9 @@ static ERL_NIF_TERM parse_options(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM
   ERL_NIF_TERM v;
   if (!enif_get_map_value(env, map, atom_imports, &o->imports) || !enif_is_list(env, o->imports))
     return opt_error(out, "imports");
+  if (!enif_get_map_value(env, map, mk_atom(env, "memories"), &o->memories) ||
+      !enif_is_list(env, o->memories))
+    return opt_error(out, "memories");
   if (!enif_get_map_value(env, map, atom_wasi, &o->wasi)) return opt_error(out, "wasi");
   if (!enif_get_map_value(env, map, atom_shim, &o->shim)) return opt_error(out, "shim");
   if (!enif_get_map_value(env, map, atom_fuel, &o->fuel)) return opt_error(out, "fuel");
@@ -381,10 +385,14 @@ static ERL_NIF_TERM bind_import(linker_entry_t *le, ErlNifEnv *out, char *module
   }
   const wasm_externtype_t *et = wasm_importtype_type(found);
   if (wasm_externtype_kind(et) != WASM_EXTERN_FUNC) {
+    int is_mem = wasm_externtype_kind(et) == WASM_EXTERN_MEMORY;
     enif_free(module);
     enif_free(name);
+    if (is_mem)
+      return mk_error_s(out, "link", "incompatible_import_type",
+                        "expected a memory, got a function");
     return mk_error_s(out, "link", "unsupported_import",
-                      "only function imports can be provided from Erlang");
+                      "only function and memory imports can be provided from Erlang");
   }
   const wasm_functype_t *ft = wasm_externtype_as_functype_const(et);
   const wasm_valtype_vec_t *rs = wasm_functype_results(ft);
@@ -457,6 +465,90 @@ static ERL_NIF_TERM bind_imports(linker_entry_t *le, module_res_t *m, ErlNifEnv 
   return result;
 }
 
+/* Creates each host-provided memory in `inst`'s store and defines it in
+ * `le->linker`. The linker is private to `inst` because memories belong to one
+ * store. */
+static ERL_NIF_TERM bind_memories(instance_t *inst, linker_entry_t *le, module_res_t *m,
+                                  ErlNifEnv *env, ERL_NIF_TERM list, ErlNifEnv *out) {
+  wasm_importtype_vec_t imports;
+  wasmtime_module_imports(m->mod, &imports);
+  ERL_NIF_TERM h, result = 0;
+  while (!result && enif_get_list_cell(env, list, &h, &list)) {
+    const ERL_NIF_TERM *t;
+    int ar;
+    ErlNifUInt64 min;
+    ErlNifSInt64 max;
+    if (!enif_get_tuple(env, h, &ar, &t) || ar != 5 || !enif_get_uint64(env, t[2], &min) ||
+        !enif_get_int64(env, t[3], &max)) {
+      result = mk_error_s(out, "link", "badarg", "memory import spec is malformed");
+      break;
+    }
+    int is64 = enif_is_identical(t[4], atom_true);
+    char *module = bin_to_cstr(env, t[0]), *name = bin_to_cstr(env, t[1]);
+    if (!module || !name) {
+      enif_free(module);
+      enif_free(name);
+      result = mk_error_s(out, "link", "badarg", "imports keys must be binaries");
+      break;
+    }
+    const wasm_importtype_t *found = find_import(&imports, module, name);
+    if (!found) {
+      enif_free(module);
+      enif_free(name);
+      continue;
+    }
+    const wasm_externtype_t *et = wasm_importtype_type(found);
+    if (wasm_externtype_kind(et) != WASM_EXTERN_MEMORY) {
+      enif_free(module);
+      enif_free(name);
+      result = mk_error_s(out, "link", "incompatible_import_type", "incompatible import type");
+      break;
+    }
+    const wasm_memorytype_t *mt_in = wasm_externtype_as_memorytype_const(et);
+    if (wasmtime_memorytype_isshared(mt_in)) {
+      enif_free(module);
+      enif_free(name);
+      result = mk_error_s(out, "link", "unsupported", "shared memories are not supported");
+      break;
+    }
+    wasm_memorytype_t *mt = NULL;
+    wasmtime_error_t *e =
+        wasmtime_memorytype_new(min, max >= 0, max >= 0 ? (uint64_t)max : 0, is64, false, 16, &mt);
+    if (e) {
+      enif_free(module);
+      enif_free(name);
+      result = error_to_term(out, e, "link");
+      break;
+    }
+    wasmtime_memory_t mem;
+    e = wasmtime_memory_new(inst->wasm.ctx, mt, &mem);
+    wasm_memorytype_delete(mt);
+    if (e) {
+      enif_free(module);
+      enif_free(name);
+      result = outcome(inst, out, e, NULL, "link");
+      break;
+    }
+    wasmtime_extern_t ext = {.kind = WASMTIME_EXTERN_MEMORY, .of.memory = mem};
+    e = wasmtime_linker_define(le->linker, inst->wasm.ctx, module, strlen(module), name,
+                               strlen(name), &ext);
+    if (e) {
+      enif_free(module);
+      enif_free(name);
+      result = error_to_term(out, e, "link");
+      break;
+    }
+    if (!inst->wasm.has_memory || strcmp(name, "memory") == 0) {
+      inst->wasm.memory = mem;
+      inst->wasm.has_memory = 1;
+    }
+    enif_free(module);
+    enif_free(name);
+  }
+  wasm_importtype_vec_delete(&imports);
+  return result;
+}
+
 void linker_entry_free(linker_entry_t *le) {
   if (!le) return;
   if (le->pre) wasmtime_instance_pre_delete(le->pre);
@@ -474,15 +566,19 @@ void linker_entry_free(linker_entry_t *le) {
   enif_free(le);
 }
 
-/* Builds the linker and InstancePre for one shape. NULL with *err set when
- * the module cannot link with it. */
-static linker_entry_t *build_entry(module_res_t *m, ErlNifEnv *env, ERL_NIF_TERM key,
-                                   ERL_NIF_TERM imports, int wasi, int monotonic, int tty_mask,
-                                   ErlNifEnv *out, ERL_NIF_TERM *err) {
+/* Builds the linker for one shape. When `inst` is NULL (shared cache), also
+ * builds InstancePre; when `inst` is set (store-owned memories), binds those
+ * memories into a private linker with `pre == NULL`. */
+static linker_entry_t *build_entry(instance_t *inst, module_res_t *m, ErlNifEnv *env,
+                                   ERL_NIF_TERM key, ERL_NIF_TERM imports, ERL_NIF_TERM memories,
+                                   int wasi, int monotonic, int tty_mask, ErlNifEnv *out,
+                                   ERL_NIF_TERM *err) {
   linker_entry_t *le = enif_alloc(sizeof *le);
   memset(le, 0, sizeof *le);
-  le->key_env = enif_alloc_env();
-  le->key = enif_make_copy(le->key_env, key);
+  if (!inst) {
+    le->key_env = enif_alloc_env();
+    le->key = enif_make_copy(le->key_env, key);
+  }
   le->linker = wasmtime_linker_new(m->engine->engine);
   *err = 0;
 #if NIF_HAVE_WASI
@@ -504,9 +600,10 @@ static linker_entry_t *build_entry(module_res_t *m, ErlNifEnv *env, ERL_NIF_TERM
      * WASI dialect (wasmedge-quickjs's sockets) is made to link. */
     wasmtime_linker_allow_shadowing(le->linker, true);
     *err = bind_imports(le, m, env, imports, out);
+    if (!*err && inst) *err = bind_memories(inst, le, m, env, memories, out);
     wasmtime_linker_allow_shadowing(le->linker, false);
   }
-  if (!*err) {
+  if (!*err && !inst) {
     wasmtime_error_t *e = wasmtime_linker_instantiate_pre(le->linker, m->mod, &le->pre);
     if (e) *err = error_to_term(out, e, "link");
   }
@@ -522,19 +619,28 @@ static linker_entry_t *build_entry(module_res_t *m, ErlNifEnv *env, ERL_NIF_TERM
 #define MAX_LINKERS 16
 
 /* The entry for this instance's shape: the module's, built on first use, or
- * a private one when the module's cache is full. */
-static ERL_NIF_TERM link_entry(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM imports, int wasi,
-                               int monotonic, ErlNifEnv *out) {
+ * a private one when the module's cache is full or store-owned memories are
+ * imported. */
+static ERL_NIF_TERM link_entry(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM imports,
+                               ERL_NIF_TERM memories, int wasi, int monotonic, ErlNifEnv *out) {
   module_res_t *m = inst->wasm.mod;
+  ERL_NIF_TERM err = 0;
+  if (!enif_is_empty_list(env, memories)) {
+    linker_entry_t *le = build_entry(inst, m, env, 0, imports, memories, wasi, monotonic,
+                                     inst->inbox.tty_mask, out, &err);
+    inst->wasm.entry = le;
+    inst->wasm.owns_entry = le != NULL;
+    return err;
+  }
   ERL_NIF_TERM key = enif_make_tuple4(env, imports, wasi ? atom_true : atom_false,
                                       monotonic ? atom_true : atom_false,
                                       enif_make_int(env, inst->inbox.tty_mask));
-  ERL_NIF_TERM err = 0;
   pthread_mutex_lock(&m->mu);
   linker_entry_t *le = m->linkers;
   while (le && !enif_is_identical(le->key, key)) le = le->next;
   if (!le) {
-    le = build_entry(m, env, key, imports, wasi, monotonic, inst->inbox.tty_mask, out, &err);
+    le = build_entry(NULL, m, env, key, imports, memories, wasi, monotonic, inst->inbox.tty_mask,
+                     out, &err);
     if (le && m->nlinkers < MAX_LINKERS) {
       le->next = m->linkers;
       m->linkers = le;
@@ -551,8 +657,12 @@ static ERL_NIF_TERM link_entry(instance_t *inst, ErlNifEnv *env, ERL_NIF_TERM im
 /* Runs the module's start section, which may call host functions. */
 static ERL_NIF_TERM instantiate_module(instance_t *inst, ErlNifEnv *out) {
   wasm_trap_t *trap = NULL;
-  wasmtime_error_t *e = wasmtime_instance_pre_instantiate(inst->wasm.entry->pre, inst->wasm.ctx,
-                                                          &inst->wasm.instance, &trap);
+  wasmtime_error_t *e =
+      inst->wasm.entry->pre
+          ? wasmtime_instance_pre_instantiate(inst->wasm.entry->pre, inst->wasm.ctx,
+                                              &inst->wasm.instance, &trap)
+          : wasmtime_linker_instantiate(inst->wasm.entry->linker, inst->wasm.ctx,
+                                        inst->wasm.mod->mod, &inst->wasm.instance, &trap);
   ERL_NIF_TERM result = outcome(inst, out, e, trap, "link");
   return enif_is_identical(result, atom_ok) ? 0 : result;
 }
@@ -636,7 +746,7 @@ ERL_NIF_TERM do_instantiate(instance_t *inst, req_t *req, ErlNifEnv *out) {
   if (grants)
     return mk_error_s(out, "link", "unsupported",
                       "network and http are for components (WASI 0.2), not core modules");
-  if ((err = link_entry(inst, env, o.imports, wasi, monotonic, out))) return err;
+  if ((err = link_entry(inst, env, o.imports, o.memories, wasi, monotonic, out))) return err;
   if ((err = instantiate_module(inst, out))) return err;
   cache_memory(inst);
   if (inst->inbox.tty_mask) {

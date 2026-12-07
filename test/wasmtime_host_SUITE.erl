@@ -122,11 +122,14 @@ imports_extra_keys_ignored(_) ->
 
 imports_non_function_refused(_) ->
     Mod = compile(~"(module (import \"env\" \"mem\" (memory 1)))"),
-    {error, #{class := link, kind := unsupported_import}} =
+    {error, #{class := link, kind := incompatible_import_type}} =
         wasmtime:instantiate(Mod, #{imports => #{{~"env", ~"mem"} => fun(_, _) -> {ok, []} end}}),
     Mod2 = compile(~"(module (import \"env\" \"g\" (global i32)))"),
     {error, #{class := link, kind := unsupported_import}} =
         wasmtime:instantiate(Mod2, #{imports => #{{~"env", ~"g"} => fun(_, _) -> {ok, []} end}}),
+    Mod3 = compile(~"(module (import \"env\" \"t\" (table 1 funcref)))"),
+    {error, #{class := link, kind := unsupported_import}} =
+        wasmtime:instantiate(Mod3, #{imports => #{{~"env", ~"t"} => fun(_, _) -> {ok, []} end}}),
     ok.
 
 imports_host_calls_other_instance(_) ->

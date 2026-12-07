@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `wasmtime:custom_sections/1` and `wasmtime_component:custom_sections/1` read
+  top-level custom sections from `.wasm` bytes or cached modules without
+  instantiating them. `wasmtime:import_types/1` reports the signatures of a
+  core module's function imports.
 - Core modules that import an ordinary linear memory can now be given one
   created from Erlang with `wasmtime_memory:new/1,2,3`. Each memory binds to
   one instance, respects store and node memory limits, and can be read and

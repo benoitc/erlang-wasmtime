@@ -21,6 +21,8 @@
 -export([run/3]).
 %% The same passes, apart, for wasmtime:snapshot/2 on a live instance.
 -export([prepare/2, fingerprint/2, capture/4]).
+%% Top-level custom section reader for core modules and components.
+-export([custom_sections/1, component_custom_sections/1]).
 
 -define(PREFIX, "__wasmtime_preinit_").
 
@@ -106,6 +108,70 @@ capture(Inst, #{parsed := M, names := Names}, Before, CompileOpts) ->
         end
     catch
         throw:{preinit, Kind, Msg} -> preinit_error(Kind, Msg)
+    end.
+
+%% Top-level custom sections in binary order, as `{Name, Payload}`.
+-spec custom_sections(binary()) -> {ok, [{binary(), binary()}]} | wasmtime:error().
+custom_sections(<<0, "asm", 1, 0, 0, 0, Rest/binary>>) ->
+    read_custom_sections(Rest);
+custom_sections(<<0, "asm", 16#0D, 0, 1, 0, Rest/binary>>) ->
+    read_custom_sections(Rest);
+custom_sections(<<0, "asm", _/binary>>) ->
+    wasmtime_error:new(malformed, unknown_binary_version, ~"unknown WebAssembly binary version");
+custom_sections(_) ->
+    wasmtime_error:new(malformed, not_wasm, ~"not a WebAssembly binary").
+
+-spec component_custom_sections(binary()) -> {ok, [{binary(), binary()}]} | wasmtime:error().
+component_custom_sections(<<0, "asm", 16#0D, 0, 1, 0, Rest/binary>>) ->
+    read_custom_sections(Rest);
+component_custom_sections(<<0, "asm", _/binary>>) ->
+    wasmtime_error:new(malformed, not_a_component, ~"binary is not a component");
+component_custom_sections(_) ->
+    wasmtime_error:new(malformed, not_wasm, ~"not a WebAssembly binary").
+
+read_custom_sections(Bin) ->
+    try
+        {ok, scan_custom_sections(Bin, [])}
+    catch
+        throw:{custom, Kind, Msg} ->
+            wasmtime_error:new(malformed, Kind, Msg)
+    end.
+
+scan_custom_sections(<<>>, Acc) ->
+    lists:reverse(Acc);
+scan_custom_sections(<<Id, Rest0/binary>>, Acc) ->
+    {Size, Rest1} = custom_uleb(Rest0, truncated_section, ~"truncated section"),
+    case Rest1 of
+        <<Payload:Size/binary, Rest/binary>> ->
+            Acc1 =
+                case Id of
+                    ?CUSTOM -> [decode_custom_section(Payload) | Acc];
+                    _ -> Acc
+                end,
+            scan_custom_sections(Rest, Acc1);
+        _ ->
+            throw({custom, truncated_section, ~"section runs past the end of the binary"})
+    end.
+
+decode_custom_section(Payload) ->
+    {Len, Rest} = custom_uleb(
+        Payload, malformed_custom_section, ~"custom section name is malformed"
+    ),
+    case Rest of
+        <<Name:Len/binary, Data/binary>> ->
+            case unicode:characters_to_binary(Name, utf8, utf8) of
+                Name -> {Name, Data};
+                _ -> throw({custom, malformed_custom_section, ~"custom section name is not UTF-8"})
+            end;
+        _ ->
+            throw({custom, malformed_custom_section, ~"custom section name is truncated"})
+    end.
+
+custom_uleb(Bin, Kind, Msg) ->
+    try
+        uleb(Bin)
+    catch
+        throw:{preinit, malformed, _} -> throw({custom, Kind, Msg})
     end.
 
 preinit_error(Kind, Msg) ->

@@ -28,6 +28,8 @@ on an instance at a time; concurrent callers are queued.
     module_options/1,
     module_kind/1,
     imports/1,
+    import_types/1,
+    custom_sections/1,
     exports/1,
     extern/2,
     func_type_of/2,
@@ -720,6 +722,49 @@ handle(#instance{handle = H}) -> H.
 -doc "List what the module imports, as `{Module, Name, Kind}`.".
 -spec imports(module_ref()) -> [{binary(), binary(), func | global | table | memory | tag}].
 imports(Mod) -> wasmtime_nif:module_imports(Mod).
+
+-doc """
+The type of every function a core module imports, as `#{{Module, Name} =>
+{Params, Results}}`.
+
+Takes a compiled module, or what `compile/1` takes. A component has no core
+function imports and answers `{ok, #{}}`.
+""".
+-spec import_types(module_ref() | binary() | {wat, iodata()}) ->
+    {ok, #{{binary(), binary()} => {[valtype()], [valtype()]}}} | error().
+import_types(Source) when is_binary(Source); is_tuple(Source) ->
+    case compile(Source) of
+        {ok, Mod} -> import_types(Mod);
+        {error, _} = Error -> Error
+    end;
+import_types(Mod) ->
+    {ok,
+        #{
+            {M, N} => {Params, Results}
+         || {M, N, Params, Results} <- wasmtime_nif:module_import_types(Mod)
+        }}.
+
+-doc """
+Top-level custom sections of a core module or component, in binary order, as
+`{Name, Payload}`.
+
+Accepts raw `.wasm` bytes or a module loaded with `load/1,2` (which keeps its
+source bytes in the module cache). Nothing is compiled or instantiated.
+""".
+-spec custom_sections(binary() | module_ref()) -> {ok, [{binary(), binary()}]} | error().
+custom_sections(Bytes) when is_binary(Bytes) ->
+    wasmtime_preinit:custom_sections(Bytes);
+custom_sections(Mod) when is_reference(Mod) ->
+    case wasmtime_module_cache:source(Mod) of
+        {ok, Bytes, _Opts} ->
+            wasmtime_preinit:custom_sections(Bytes);
+        error ->
+            wasmtime_error:new(
+                invalid,
+                module_not_loaded,
+                ~"custom sections require bytes or a module from load/1,2"
+            )
+    end.
 
 -doc """
 What a module, or the module of an instance, exports, as erlang_wasm's

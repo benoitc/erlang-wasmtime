@@ -61,7 +61,8 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Worker limits | `max_host_calls`, `max_heap_words` on both workers |
 | Instance worker | `wasmtime_instance_worker`: one instance in a process, a deadline per request, `fresh` or `reuse` between requests; see [workers](worker.md) |
 | Module cache | `load/1,2`, `load_file/1`, `unload/1`: one compiled module per source and option set for the node, a claim per load, given back by `unload/1` or when the loader dies; caps `max_resident_modules`, `max_resident_module_bytes`, `max_module_loads_per_second`, `max_module_bytes`; needs the application started |
-| Function types without an instance | `func_types_of/1`, `func_type_of/2`, on a module or on bytes |
+| Function types without an instance | `func_types_of/1`, `func_type_of/2`, `import_types/1`, on a module or on bytes |
+| Custom sections | `custom_sections/1` on `wasmtime` (core modules and components) and `wasmtime_component` (components), from bytes or a cached module |
 | Limit presets | `wasmtime_limits`: `untrusted/0`, `trusted/0`, `merge/2`, `validate/1`; `timeout`, `fuel` and `max_memory_pages` at instantiate, the first two as defaults of every call |
 | Errors on one line | `format_error/1`, for logs |
 | Caller death | the abandoned call is interrupted, queued calls proceed |

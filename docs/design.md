@@ -30,7 +30,7 @@ thread, but never from two at once.
 | Change engine settings, compile options, the pooling allocator, precompiled compatibility | `c_src/nif_engine.c` and `src/wasmtime_options.erl` |
 | Change pre-initialization | `src/wasmtime_preinit.erl` (parse, instrument, rewrite) and `c_src/nif_preinit.c` (what is read back) |
 | Change what `clocks => monotonic` allows | `c_src/nif_clock.c` (preview 1), `refuse_wall_clock` in `c_src/nif_component.c` (WASI 0.2) |
-| Change how components link, call or serve imports | `c_src/nif_component.c` |
+| Change how components link, call, describe or serve imports | `c_src/nif_component.c`, `src/wasmtime_component.erl`, `src/wasmtime_wit_check.erl` |
 | Change how a component is served HTTP requests | `src/wasmtime_http_serve.erl`, `c_src/nif_http.c`, `scripts/wasmtime-patches/0006-*` |
 | Change the HTTP listener | `src/wasmtime_http_listener.erl` (processes, responses), `src/wasmtime_http1.erl` (reading), `src/wasmtime_http1_writer.erl` (writing), then "The HTTP listener" |
 | Change how a component's own requests reach a transport | `src/wasmtime_http_transport.erl`, `c_src/nif_http.c`, `scripts/wasmtime-patches/0007-*` |
@@ -749,3 +749,5 @@ Rules a change must keep:
 | 256 MB memory limit | `DEFAULT_MEMORY_LIMIT` | a guest is isolated by default; growing past this traps | the memory a guest may claim |
 | 10 instances, 100 tables, 10 M elements | limits in `nif_options/3` | store limiter defaults matching Wasmtime's own | resource caps per store |
 | 128 fibers per store | `max_fibers_opt` in `src/wasmtime.erl`, `wasmtime_store_set_max_fibers` | each live fiber holds a 2 MB guard-paged native stack (lazily committed); the cap bounds virtual address space per instance | `fiber_limit` sooner or later |
+| 64 WIT type nesting depth | `DESCRIBE_MAX_DEPTH` in `c_src/nif_component.c` | bounds recursion when walking component types in `component_describe` | `type_too_deep` on deeper types |
+| 256 MiB stored / 1 GiB inflated snapshot, 512 MiB file store cap | `?SNAP_MAX_STORED`, `?SNAP_MAX_INFLATED` in `src/wasmtime.erl`; `?DEFAULT_MAX_BYTES` in `src/wasmtime_snapshot_storage_file.erl` | bounds decompression and disk usage on snapshot decode and persistent storage | `snapshot_too_large` or earlier LRU eviction |

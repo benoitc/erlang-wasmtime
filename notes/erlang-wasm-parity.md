@@ -1,6 +1,6 @@
 # Parity with erlang_wasm
 
-Goal: everything a user of erlang_wasm 0.14.0 can call works here with the
+Goal: everything a user of erlang_wasm 0.21.0 can call works here with the
 same name, arity, options and result shape, or is refused with an error and
 listed under "Deferred" in `docs/features.md` with the reason. Modules keep
 the `wasmtime_` prefix. Where the two differed, this library changed to match
@@ -22,11 +22,13 @@ function neither lists. Update both together.
 | `wasm_limits` | `wasmtime_limits` | done |
 | `wasm_engine`: `page_limit/0`, `set_page_limit/1`, `pages_in_use/0`, `stats/0` | `wasmtime_engine` | done; no limit unless set |
 | `wasm_component`: `host_*` | `wasmtime_component` | done |
-| `wasm_component`: `decode`, `prepare`, `instantiate`, `call`, `call_async`, `destroy`, `exports`, `drop_resource`, `import_fun` | `wasmtime_component` | done |
+| `wasm_component`: `decode`, `prepare`, `describe`, `check`, `custom_sections`, `instantiate`, `call`, `call_async`, `destroy`, `exports`, `drop_resource`, `import_fun` | `wasmtime_component` | done |
 | `wasm_component`: `start_async`, `pump` | `wasmtime_component` | done; `pump` counts the ends waited on, not the tasks |
 | `wasm_async`: `host_read`, `host_future_await`, `host_sink`, `host_close` | `wasmtime_async` | done; ends are opaque terms of their instance |
 | `wasm_async`: `host_stream`, `host_future`, `host_write`, `host_future_resolve` | `wasmtime_async` | done, inside host functions |
-| `wasm_component`: `snapshot`, `restore`, `acquire`, `release` | none | refused: no component snapshots |
+| `wasm_component`: `snapshot`, `restore`, `acquire`, `release`, `encode_snapshot`, `decode_snapshot`, `save_snapshot`, `load_snapshot`, `image_paths`, `instantiation_paths` | none | refused: no component snapshots |
+| `wasi_config` | `wasmtime_wasi_config` | done; also `config` option on `wasmtime_wasi_preview2`, `preview3` and `wasmtime_http_serve` |
+| `wasm_snapshot_storage`, `wasm_snapshot_storage_file` | `wasmtime_snapshot_storage`, `wasmtime_snapshot_storage_file` | done |
 | `wasi`: `run`, `imports` | `wasmtime_wasi` | done; `imports` carries the configuration, not functions |
 | `wasi_preview1`: `exit_code`, `imports/1` | `wasmtime_wasi_preview1` | done |
 | `wasi_preview1:imports` and the other map builders | none | refused: Wasmtime implements WASI |
@@ -49,7 +51,7 @@ function neither lists. Update both together.
 | `wasm_javascript`, `wasm_python`, `wasm_lua` | `wasmtime_*` | done; the same reactors |
 | `wasm_adapter_conformance` | `wasmtime_adapter_conformance` | done; cases about the journal, registered actions and a suspended reaper left out |
 | `wasm`: `precompile`, `preload`, `preload_app` (0.14) | `serialize`, `deserialize_file` | refused: Wasmtime has one tier |
-| `wasm_memory`: `new/1`, `new/2`, `is_mem/1`, `is_shared/1`, `size_pages/1`, `size_bytes/1`, `free/1` | `wasmtime_memory` | done, ordinary single-instance memories only |
+| `wasm_memory`: `new/1,2,3`, `is_mem/1`, `is_shared/1`, `size_pages/1`, `size_bytes/1`, `free/1` | `wasmtime_memory` | done, ordinary single-instance memories only; `new_shared/1` refused |
 | `wasm_jit`, `wasm_code_cache`, `wasm_snapshot_store` | none | compiled tier refused (Wasmtime has one tier) |
 
 ## Options

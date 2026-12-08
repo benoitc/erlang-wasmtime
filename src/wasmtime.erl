@@ -41,6 +41,9 @@ on an instance at a time; concurrent callers are queued.
     instantiate/1, instantiate/2, instantiate/3,
     call/3, call/4,
     call_ref/3, call_ref/4,
+    start_fiber/3, start_fiber/4,
+    resume_fiber/3, resume_fiber/4,
+    drop_fiber/2,
     call_async/3,
     await/2, await/3,
     interrupt/1,
@@ -94,6 +97,7 @@ on an instance at a time; concurrent callers are queued.
     module_ref/0,
     instance/0,
     call_ref/0,
+    fiber/0,
     value/0,
     ref/0,
     error/0,
@@ -157,6 +161,8 @@ on an instance at a time; concurrent callers are queued.
 -doc "An image of an initialized instance, from `snapshot/1,2` or `load_snapshot/2`.".
 -opaque snapshot() :: #snapshot{}.
 -opaque call_ref() :: {call_ref, pos_integer()}.
+-doc "A suspended cooperative core fiber, from `start_fiber/3,4` or `resume_fiber/3,4`.".
+-opaque fiber() :: {fiber, reference(), pos_integer()}.
 
 -doc """
 A WebAssembly value. `nan`, `infinity` and `neg_infinity` stand for the floats
@@ -219,7 +225,8 @@ components.md). See building.md, "Runtime-only builds".
     component_streams := boolean(),
     component_live_streams := boolean(),
     component_host_streams := boolean(),
-    memory_budget := boolean()
+    memory_budget := boolean(),
+    core_fibers := boolean()
 }.
 
 -doc """
@@ -298,7 +305,7 @@ argument list alone and return the value itself, erlang_wasm's typed form
 -type host_fun() ::
     fun(
         (host_context(), [value() | term()]) ->
-            {ok, [value() | term()]} | {trap, term()} | {error, term()}
+            {ok, [value() | term()]} | {suspend, term()} | {trap, term()} | {error, term()}
     )
     | {module(), atom()}
     | fun(([term()]) -> term()).
@@ -400,6 +407,7 @@ A value type, spelled as erlang_wasm does. A reference to a concrete
     max_tables => pos_integer() | unlimited,
     max_table_elements => pos_integer() | unlimited,
     max_instances => pos_integer() | unlimited,
+    max_fibers => pos_integer(),
     timeout => timeout(),
     fuel => pos_integer() | infinity,
     max_memory_pages => non_neg_integer() | infinity,
@@ -1253,6 +1261,7 @@ nif_options(Mod, Imports, Mems, Opts, Wasi) ->
         max_table_elements => limit(max_table_elements, Opts, 10_000_000),
         %% a component holds several core instances (componentize-py: 16)
         max_instances => limit(max_instances, Opts, default_instances(Mod)),
+        max_fibers => max_fibers_opt(Opts),
         host_timeout => HostTimeout,
         host => HostPid,
         inbox_limit => InboxLimit,
@@ -1349,6 +1358,11 @@ limit(Key, Opts, Default) ->
         N when is_integer(N), N > 0 -> N
     end.
 
+max_fibers_opt(Opts) ->
+    N = maps:get(max_fibers, Opts, 128),
+    true = is_integer(N) andalso N > 0 andalso N =< 16#FFFFFFFF,
+    N.
+
 bin(B) when is_binary(B) -> B;
 bin(L) -> unicode:characters_to_binary(L).
 
@@ -1431,6 +1445,92 @@ call_ref(Inst, Ref, Args, Opts) when is_reference(Ref), is_list(Args), is_map(Op
         ok ?= check_call_limits(Opts),
         do_call(Inst, Ref, Args, Opts)
     end.
+
+-doc #{equiv => start_fiber(Inst, Name, Args, #{})}.
+-spec start_fiber(instance(), iodata() | ref(), [value()]) ->
+    {ok, [value()]} | {suspended, fiber(), term()} | error().
+start_fiber(Inst, Name, Args) -> start_fiber(Inst, Name, Args, #{}).
+
+-doc """
+Call a core module export on a cooperative fiber stack.
+
+Normal host functions run as in `call/4`. When a host function returns
+`{suspend, Payload}`, the fiber suspends right inside that host call and this
+function returns `{suspended, Fiber, Payload}`, leaving the instance idle so
+you can inspect memory, start another fiber, or resume a parked one with
+`resume_fiber/3,4`.
+
+Requires a library with `core_fibers => true` (`features/0`). Bounded by
+`max_fibers` (default 128; exceeding answers `{exhaustion, fiber_limit}`).
+""".
+-spec start_fiber(
+    instance(),
+    iodata() | ref(),
+    [value()],
+    #{timeout => timeout(), fuel => non_neg_integer() | infinity}
+) -> {ok, [value()]} | {suspended, fiber(), term()} | error().
+start_fiber(#instance{kind = component}, _Name, _Args, _Opts) ->
+    wasmtime_error:new(link, unsupported, ~"core fibers are for core modules, not components");
+start_fiber(#instance{ref = Ref} = Inst, Name, Args, Opts) when is_list(Args), is_map(Opts) ->
+    Target =
+        case is_reference(Name) of
+            true -> Name;
+            false -> iolist_to_binary(Name)
+        end,
+    maybe
+        ok ?= check_call_limits(Opts),
+        wrap_fiber(Ref, do_call(Inst, {fiber_start, Target}, Args, Opts))
+    end.
+
+-doc #{equiv => resume_fiber(Inst, Fiber, Reply, #{})}.
+-spec resume_fiber(
+    instance(), fiber(), {ok, [value()]} | {trap, term()} | {error, term()}
+) -> {ok, [value()]} | {suspended, fiber(), term()} | error().
+resume_fiber(Inst, Fiber, Reply) -> resume_fiber(Inst, Fiber, Reply, #{}).
+
+-doc """
+Resume a suspended fiber, passing `Reply` as the return value of the host
+function that suspended it.
+
+`Reply` is `{ok, Results}` to continue guest execution, or `{trap, Reason}` /
+`{error, Reason}` to trap at the suspended host call.
+""".
+-spec resume_fiber(
+    instance(),
+    fiber(),
+    {ok, [value()]} | {trap, term()} | {error, term()},
+    #{timeout => timeout(), fuel => non_neg_integer() | infinity}
+) -> {ok, [value()]} | {suspended, fiber(), term()} | error().
+resume_fiber(#instance{ref = Ref} = Inst, {fiber, Ref, FiberId}, Reply, Opts) when is_map(Opts) ->
+    maybe
+        ok ?= check_call_limits(Opts),
+        {ok, Encoded} ?= encode_fiber_reply(Reply),
+        wrap_fiber(Ref, do_call(Inst, {fiber_resume, FiberId}, [Encoded], Opts))
+    end;
+resume_fiber(#instance{}, {fiber, _, _}, _Reply, Opts) when is_map(Opts) ->
+    wasmtime_error:new(link, bad_fiber, ~"fiber belongs to another instance").
+
+-doc """
+Discard a suspended fiber, unwinding its stack cleanly without trapping the
+instance.
+""".
+-spec drop_fiber(instance(), fiber()) -> ok | error().
+drop_fiber(#instance{ref = Ref} = Inst, {fiber, Ref, FiberId}) ->
+    do_call(Inst, {fiber_drop, FiberId}, [], #{});
+drop_fiber(#instance{}, {fiber, _, _}) ->
+    wasmtime_error:new(link, bad_fiber, ~"fiber belongs to another instance").
+
+wrap_fiber(Ref, {suspended, FiberId, Payload}) -> {suspended, {fiber, Ref, FiberId}, Payload};
+wrap_fiber(_Ref, Other) -> Other.
+
+encode_fiber_reply({ok, Results}) when is_list(Results) ->
+    {ok, {ok, Results}};
+encode_fiber_reply({Failed, Reason}) when Failed =:= trap; Failed =:= error ->
+    {ok, host_error(#{reason => Reason})};
+encode_fiber_reply(Other) ->
+    wasmtime_error:new(link, badarg, ~"fiber reply must be {ok, Results} or {trap, Reason}", #{
+        reply => Other
+    }).
 
 do_call(#instance{defaults = Defaults} = Inst, Name, Args, Opts0) ->
     Opts = maps:merge(Defaults, Opts0),
@@ -1677,6 +1777,7 @@ run_fun(Imports, Key, #instance{kind = Kind} = Inst, Args) ->
         {ok, [Value]} when Kind =:= component -> {ok, Value};
         {ok, []} when Kind =:= component -> {ok, undefined};
         {ok, Results} when Kind =:= module, is_list(Results) -> {ok, Results};
+        {suspend, Payload} when Kind =:= module -> {suspend, Payload};
         {Failed, Reason} when Failed =:= trap; Failed =:= error ->
             host_error(#{host => Key, reason => Reason});
         Other ->

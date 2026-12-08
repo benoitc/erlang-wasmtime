@@ -573,6 +573,7 @@ nif_options_by_key(_) ->
         max_tables => 1,
         max_table_elements => 1,
         max_instances => 1,
+        max_fibers => 128,
         host_timeout => 1000,
         host => undefined,
         stream => self(),

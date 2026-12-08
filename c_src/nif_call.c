@@ -74,6 +74,7 @@ ERL_NIF_TERM do_call(instance_t *inst, req_t *req, ErlNifEnv *out) {
 #ifdef WASMTIME_FEATURE_COMPONENT_MODEL
   if (inst->wasm.component) return component_call(inst, req, out);
 #endif
+  if (enif_is_tuple(env, req->name)) return do_fiber_request(inst, req, out);
   ErlNifBinary name;
   wasmtime_func_t func;
   ref_t *r;

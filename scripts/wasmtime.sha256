@@ -1,7 +1,7 @@
-83ba6a62a7aac7b801f70b948b94ce1c615a5790ce60003f1eeb2063ee32b468  wasmtime-v51.0.0-aarch64-linux-c-api.tar.xz
-49268f9b90ac3ef1bb933e473b7027cf720bb98169ee1a18e0a91cebc98a03b5  wasmtime-v51.0.0-aarch64-macos-c-api.tar.xz
-708a31467f7336f15e8f10d177edc9fc4ab5b8cda515d6679d6ff9dc12f1b577  wasmtime-v51.0.0-aarch64-musl-c-api.tar.xz
-9fa08063e809ba703c0fd6a397425b635e80874630cb9ae3550544ea2fbfba51  wasmtime-v51.0.0-x86_64-freebsd-c-api.tar.xz
-4ea9299c1c5c12d4e55695be93b1aefc1d0250fa1af9bb9f33ddfe87b122a9ab  wasmtime-v51.0.0-x86_64-linux-c-api.tar.xz
-50f8dccf5385b20854f642419c697ee428c3b838861e9dc28998924a1cc95902  wasmtime-v51.0.0-x86_64-macos-c-api.tar.xz
-7ed7e730d4d18f447f8f3219b64c5c149f1ec5c7daaca4b266ac9187248ec967  wasmtime-v51.0.0-x86_64-musl-c-api.tar.xz
+e67dc2572f1247b48aaf5755eb23c51da21a24b7ac9fbf05362bb9d9ad49f83e  wasmtime-v51.0.0-aarch64-linux-c-api.tar.xz
+a0c7ef4c2f89ae5fa51d865be2adaa57f1e27ff2673421a9519fb51252062497  wasmtime-v51.0.0-aarch64-macos-c-api.tar.xz
+f58b7ebdbfda6e95ff2cc580187e33a578f56f87cc592a3e6f77e7a153c6b16f  wasmtime-v51.0.0-aarch64-musl-c-api.tar.xz
+dadabf12100b78529914acd0b1019c7bbe66fb789b5dcbe4cc1ba7ac4da9edeb  wasmtime-v51.0.0-x86_64-freebsd-c-api.tar.xz
+c4779c380e549b89015dc0a90e33c7f506d7fa562fe6c0c288e33077f133cab7  wasmtime-v51.0.0-x86_64-linux-c-api.tar.xz
+e4ad20429d73be59612d80898c656ace85b10536388e5df3dd1f8fd8bb6996e4  wasmtime-v51.0.0-x86_64-macos-c-api.tar.xz
+9f89549fb8e569e57c2886af259e8e8eea2dce2ad14f97f41cefe79f5840d641  wasmtime-v51.0.0-x86_64-musl-c-api.tar.xz

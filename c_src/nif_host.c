@@ -93,12 +93,42 @@ static void spin_for_reply(instance_t *inst) {
 /* Runs on the instance thread, inside wasmtime_func_call. The mutex is not
  * held while the guest runs, so take it here. */
 
+/* Decodes {ok, Results} | {error, Map} in `renv` (`reply`) into `*results` or
+ * `*fail` / `inst->host.error`. Called with `inst->mu` held. */
+static enum host_status parse_host_reply(instance_t *inst, ErlNifEnv *renv, ERL_NIF_TERM reply,
+                                         ERL_NIF_TERM *results, const char **fail) {
+  const ERL_NIF_TERM *tup;
+  int arity;
+  if (!enif_get_tuple(renv, reply, &arity, &tup) || arity != 2) {
+    *fail = "bad_reply";
+    return HOST_FAILED;
+  }
+  if (enif_is_identical(tup[0], atom_error)) {
+    if (!enif_is_map(renv, tup[1])) {
+      *fail = "bad_reply";
+      return HOST_FAILED;
+    }
+    enif_clear_env(inst->host.error_env);
+    inst->host.error = enif_make_copy(inst->host.error_env, reply);
+    inst->host.failed = 1;
+    return HOST_FAILED;
+  }
+  if (!enif_is_identical(tup[0], atom_ok)) {
+    *fail = "bad_reply";
+    return HOST_FAILED;
+  }
+  *results = tup[1];
+  return HOST_OK;
+}
+
 /* Sends {wasmtime_host_call, Ref, Id, {Module, Name}, Args} (`args` lives in
  * `menv`, consumed here) and waits for the reply. Returns with the mutex
- * held. On HOST_OK, *results is the reply's result list in inst->host.reply_env;
- * on HOST_FAILED, inst->host.failed is set or *fail is the reason's atom. */
-enum host_status host_exchange(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv, ERL_NIF_TERM args,
-                               ERL_NIF_TERM *results, const char **fail) {
+ * held. When `suspend_ctx` is non-NULL and the call runs on a core fiber,
+ * `{suspend, Payload}` suspends the fiber until `resume_fiber` supplies the
+ * reply or `drop_fiber`/teardown aborts it (HOST_FIBER_ABORT). */
+static enum host_status host_exchange_ex(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv,
+                                         ERL_NIF_TERM args, wasmtime_context_t *suspend_ctx,
+                                         ERL_NIF_TERM *results, const char **fail) {
   *fail = NULL;
   pthread_mutex_lock(&inst->mu);
   if (inst->host.abort || inst->queue.current->cancelled) {
@@ -132,9 +162,9 @@ enum host_status host_exchange(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv, 
     struct timespec deadline;
     add_ms(&deadline, inst->host.timeout_ms);
     while (!inst->host.has_reply && !inst->host.abort) {
-      if (fn->event) {
-        /* a slow reader is the caller's own business; its call's timeout and
-         * its death end the wait */
+      if (fn->event || inst->host.timeout_ms == UINT32_MAX) {
+        /* a slow reader or host_timeout => infinity: the call's timeout,
+         * interrupt/1 or caller death ends the wait */
         pthread_cond_wait(&inst->cv, &inst->mu);
       } else if (pthread_cond_timedwait(&inst->cv, &inst->mu, &deadline) == ETIMEDOUT) {
         if (!inst->host.has_reply && !inst->host.abort) *fail = "host_timeout";
@@ -147,31 +177,39 @@ enum host_status host_exchange(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv, 
   if (interrupted) return HOST_INTERRUPTED;
   if (*fail) return HOST_FAILED;
 
-  /* {ok, Results} | {error, Map}: the error the request answers with */
   ErlNifEnv *renv = inst->host.reply_env;
   const ERL_NIF_TERM *tup;
   int arity;
-  if (!enif_get_tuple(renv, inst->host.reply, &arity, &tup) || arity != 2) {
-    *fail = "bad_reply";
-    return HOST_FAILED;
-  }
-  if (enif_is_identical(tup[0], atom_error)) {
-    if (!enif_is_map(renv, tup[1])) {
+  if (enif_get_tuple(renv, inst->host.reply, &arity, &tup) && arity == 2 &&
+      enif_is_identical(tup[0], mk_atom(renv, "suspend"))) {
+    if (!suspend_ctx || !inst->fiber.active || !fibers_available()) {
       *fail = "bad_reply";
       return HOST_FAILED;
     }
-    enif_clear_env(inst->host.error_env);
-    inst->host.error = enif_make_copy(inst->host.error_env, inst->host.reply);
-    inst->host.failed = 1;
-    return HOST_FAILED;
+    enif_clear_env(inst->fiber.yield_env);
+    inst->fiber.yield_val = enif_make_copy(inst->fiber.yield_env, tup[1]);
+    pthread_mutex_unlock(&inst->mu);
+    bool resumed = wasmtime_core_fiber_suspend(suspend_ctx);
+    pthread_mutex_lock(&inst->mu);
+    if (!resumed) return HOST_FIBER_ABORT;
+    /* Copy the resume reply into inst->host.reply_env so the caller reads it
+     * identically to a normal host reply. */
+    enif_clear_env(inst->host.reply_env);
+    inst->host.reply = enif_make_copy(inst->host.reply_env, inst->fiber.reply);
+    return parse_host_reply(inst, inst->host.reply_env, inst->host.reply, results, fail);
   }
-  *results = tup[1];
-  return HOST_OK;
+  return parse_host_reply(inst, renv, inst->host.reply, results, fail);
+}
+
+enum host_status host_exchange(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv, ERL_NIF_TERM args,
+                               ERL_NIF_TERM *results, const char **fail) {
+  return host_exchange_ex(inst, fn, menv, args, NULL, results, fail);
 }
 
 /* After host_exchange, with the mutex released: the trap to return, if any. */
 wasm_trap_t *host_outcome(instance_t *inst, const hostfn_t *fn, enum host_status st,
                           const char *fail, const char *detail) {
+  if (st == HOST_FIBER_ABORT) return wasmtime_trap_new("fiber dropped", 13);
   if (st == HOST_INTERRUPTED) {
     inst->interrupted_fired = 1;
     return wasmtime_trap_new("interrupted", 11);
@@ -201,7 +239,8 @@ wasm_trap_t *host_callback(void *envp, wasmtime_caller_t *caller, wasmtime_val_r
         enif_make_list_cell(menv, raw_to_term(menv, kind_of(pt->data[i - 1]), &vals[i - 1]), list);
 
   ERL_NIF_TERM results;
-  enum host_status st = host_exchange(inst, fn, menv, list, &results, &fail);
+  enum host_status st =
+      host_exchange_ex(inst, fn, menv, list, wasmtime_caller_context(caller), &results, &fail);
   if (st == HOST_OK) {
     ErlNifEnv *renv = inst->host.reply_env;
     ERL_NIF_TERM l = results, h;

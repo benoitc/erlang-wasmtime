@@ -1,0 +1,519 @@
+diff --git a/crates/c-api/include/wasmtime.h b/crates/c-api/include/wasmtime.h
+index d94b9b8..23fcaa3 100644
+--- a/crates/c-api/include/wasmtime.h
++++ b/crates/c-api/include/wasmtime.h
+@@ -207,6 +207,7 @@
+ #include <wasmtime/exnref.h>
+ #include <wasmtime/extern.h>
+ #include <wasmtime/externref.h>
++#include <wasmtime/fiber.h>
+ #include <wasmtime/func.h>
+ #include <wasmtime/global.h>
+ #include <wasmtime/instance.h>
+diff --git a/crates/c-api/include/wasmtime/fiber.h b/crates/c-api/include/wasmtime/fiber.h
+new file mode 100644
+index 0000000..38ecfc1
+--- /dev/null
++++ b/crates/c-api/include/wasmtime/fiber.h
+@@ -0,0 +1,91 @@
++/**
++ * \file wasmtime/fiber.h
++ *
++ * \brief Cooperative core-module fibers on a single Wasmtime store.
++ */
++
++#ifndef WASMTIME_FIBER_H
++#define WASMTIME_FIBER_H
++
++#include <wasmtime/conf.h>
++
++#ifdef WASMTIME_FEATURE_ASYNC
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <wasm.h>
++#include <wasmtime/error.h>
++#include <wasmtime/func.h>
++#include <wasmtime/store.h>
++#include <wasmtime/val.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/// \brief Cooperative core fibers are available in this library.
++#define WASMTIME_HAS_CORE_FIBERS 1
++
++/// \brief The fiber finished (returned, trapped or failed).
++#define WASMTIME_FIBER_DONE 0
++/// \brief The fiber suspended via #wasmtime_core_fiber_suspend.
++#define WASMTIME_FIBER_SUSPENDED 1
++
++/**
++ * \brief Sets the maximum number of live fibers allowed in `store` (default 64).
++ */
++WASM_API_EXTERN void wasmtime_store_set_max_fibers(wasmtime_context_t *store,
++                                                   uint32_t max_fibers);
++
++/**
++ * \brief Starts `func` on a new cooperative fiber using the raw ABI
++ * (`vals[0..nvals]`, as in #wasmtime_func_call_unchecked).
++ *
++ * If the fiber suspends, `*status_out` is #WASMTIME_FIBER_SUSPENDED and
++ * `*fiber_id_out` receives the fiber's handle in `store`. If it completes,
++ * `*status_out` is #WASMTIME_FIBER_DONE and results are written back to `vals`.
++ */
++WASM_API_EXTERN wasmtime_error_t *wasmtime_core_fiber_start(
++    wasmtime_context_t *store, const wasmtime_func_t *func,
++    wasmtime_val_raw_t *vals, size_t nvals, uint64_t *fiber_id_out,
++    uint8_t *status_out, wasm_trap_t **trap_out);
++
++/**
++ * \brief Resumes a suspended fiber until it suspends again or completes.
++ *
++ * On #WASMTIME_FIBER_DONE, results are written into `vals[0..nvals]`.
++ */
++WASM_API_EXTERN wasmtime_error_t *wasmtime_core_fiber_resume(
++    wasmtime_context_t *store, uint64_t fiber_id, wasmtime_val_raw_t *vals,
++    size_t nvals, uint8_t *status_out, wasm_trap_t **trap_out);
++
++/**
++ * \brief Suspends the currently running core fiber from inside a host callback,
++ * releasing the store until resumed or dropped.
++ *
++ * Returns `true` when resumed normally, or `false` when the fiber was dropped
++ * (or called outside a core fiber), in which case the host callback must return
++ * a trap so Wasmtime unwinds the fiber stack cleanly.
++ */
++WASM_API_EXTERN bool wasmtime_core_fiber_suspend(wasmtime_context_t *store);
++
++/**
++ * \brief Unwinds and frees one suspended fiber without trapping the store.
++ * Returns `true` if `fiber_id` was present.
++ */
++WASM_API_EXTERN bool wasmtime_core_fiber_drop(wasmtime_context_t *store,
++                                              uint64_t fiber_id);
++
++/**
++ * \brief Unwinds and frees all suspended core fibers in `store`.
++ */
++WASM_API_EXTERN void wasmtime_core_fiber_drop_all(wasmtime_context_t *store);
++
++#ifdef __cplusplus
++} // extern "C"
++#endif
++
++#endif // WASMTIME_FEATURE_ASYNC
++
++#endif // WASMTIME_FIBER_H
+diff --git a/crates/c-api/src/fiber.rs b/crates/c-api/src/fiber.rs
+new file mode 100644
+index 0000000..fa3768e
+--- /dev/null
++++ b/crates/c-api/src/fiber.rs
+@@ -0,0 +1,168 @@
++//! Cooperative core-module fibers on a single Wasmtime store.
++
++use crate::{WasmtimeStoreContextMut, wasm_trap_t, wasmtime_error_t};
++use std::panic::{self, AssertUnwindSafe};
++use std::sync::{Arc, Mutex};
++use wasmtime::{Error, Func, Result, Trap, ValRaw, format_err};
++#[cfg(feature = "gc")]
++use wasmtime::ThrownException;
++
++pub const WASMTIME_FIBER_DONE: u8 = 0;
++pub const WASMTIME_FIBER_SUSPENDED: u8 = 1;
++
++pub(crate) type FiberResultSlot = Arc<Mutex<Option<Result<Vec<ValRaw>>>>>;
++
++#[cfg(feature = "gc")]
++fn is_trap_like(err: &Error) -> bool {
++    err.is::<Trap>() || err.is::<ThrownException>()
++}
++
++#[cfg(not(feature = "gc"))]
++fn is_trap_like(err: &Error) -> bool {
++    err.is::<Trap>()
++}
++
++fn fiber_err(err: Error, trap_ret: &mut *mut wasm_trap_t) -> Option<Box<wasmtime_error_t>> {
++    if is_trap_like(&err) {
++        *trap_ret = Box::into_raw(Box::new(wasm_trap_t::new(err)));
++        None
++    } else {
++        Some(Box::new(wasmtime_error_t::from(err)))
++    }
++}
++
++fn panic_to_err(panic: Box<dyn std::any::Any + Send>) -> Error {
++    if let Some(s) = panic.downcast_ref::<&str>() {
++        format_err!("rust panic: {s}")
++    } else if let Some(s) = panic.downcast_ref::<String>() {
++        format_err!("rust panic: {s}")
++    } else {
++        format_err!("rust panic")
++    }
++}
++
++unsafe fn finish_slot(
++    slot: FiberResultSlot,
++    vals: *mut ValRaw,
++    nvals: usize,
++    trap_ret: &mut *mut wasm_trap_t,
++) -> Option<Box<wasmtime_error_t>> {
++    match slot.lock().unwrap().take() {
++        Some(Ok(buf)) => {
++            if nvals > 0 && !vals.is_null() {
++                let dst = crate::slice_from_raw_parts_mut(vals, nvals);
++                let n = dst.len().min(buf.len());
++                dst[..n].copy_from_slice(&buf[..n]);
++            }
++            None
++        }
++        Some(Err(err)) => fiber_err(err, trap_ret),
++        None => Some(Box::new(wasmtime_error_t::from(format_err!(
++            "fiber ended without a result"
++        )))),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_store_set_max_fibers(
++    mut store: WasmtimeStoreContextMut<'_>,
++    max_fibers: u32,
++) {
++    store.set_max_fibers(max_fibers);
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wasmtime_core_fiber_start(
++    mut store: WasmtimeStoreContextMut<'_>,
++    func: &Func,
++    vals: *mut ValRaw,
++    nvals: usize,
++    fiber_id_out: &mut u64,
++    status_out: &mut u8,
++    trap_ret: &mut *mut wasm_trap_t,
++) -> Option<Box<wasmtime_error_t>> {
++    *trap_ret = std::ptr::null_mut();
++    *status_out = WASMTIME_FIBER_DONE;
++    *fiber_id_out = 0;
++
++    let mut buf = if nvals > 0 && !vals.is_null() {
++        crate::slice_from_raw_parts(vals, nvals).to_vec()
++    } else {
++        Vec::new()
++    };
++    let func = *func;
++    let slot: FiberResultSlot = Arc::new(Mutex::new(None));
++    let slot_in = Arc::clone(&slot);
++
++    match store.core_fiber_start(move |mut store| {
++        let res = panic::catch_unwind(AssertUnwindSafe(|| {
++            unsafe { func.call_unchecked(&mut store, buf.as_mut_slice()) }
++        }));
++        let out = match res {
++            Ok(Ok(())) => Ok(buf),
++            Ok(Err(e)) => Err(e),
++            Err(p) => Err(panic_to_err(p)),
++        };
++        *slot_in.lock().unwrap() = Some(out);
++        Ok(())
++    }) {
++        Ok(None) => finish_slot(slot, vals, nvals, trap_ret),
++        Ok(Some(id)) => {
++            store.data_mut().fiber_results.insert(id, slot);
++            *fiber_id_out = id;
++            *status_out = WASMTIME_FIBER_SUSPENDED;
++            None
++        }
++        Err(e) => Some(Box::new(wasmtime_error_t::from(e))),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn wasmtime_core_fiber_resume(
++    mut store: WasmtimeStoreContextMut<'_>,
++    fiber_id: u64,
++    vals: *mut ValRaw,
++    nvals: usize,
++    status_out: &mut u8,
++    trap_ret: &mut *mut wasm_trap_t,
++) -> Option<Box<wasmtime_error_t>> {
++    *trap_ret = std::ptr::null_mut();
++    *status_out = WASMTIME_FIBER_DONE;
++
++    match store.core_fiber_resume(fiber_id) {
++        Ok(Some(_)) => {
++            *status_out = WASMTIME_FIBER_SUSPENDED;
++            None
++        }
++        Ok(None) => match store.data_mut().fiber_results.remove(&fiber_id) {
++            Some(slot) => finish_slot(slot, vals, nvals, trap_ret),
++            None => Some(Box::new(wasmtime_error_t::from(format_err!(
++                "missing fiber result slot"
++            )))),
++        },
++        Err(e) => {
++            store.data_mut().fiber_results.remove(&fiber_id);
++            Some(Box::new(wasmtime_error_t::from(e)))
++        }
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_core_fiber_suspend(mut store: WasmtimeStoreContextMut<'_>) -> bool {
++    store.core_fiber_suspend().is_ok()
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_core_fiber_drop(
++    mut store: WasmtimeStoreContextMut<'_>,
++    fiber_id: u64,
++) -> bool {
++    store.data_mut().fiber_results.remove(&fiber_id);
++    store.core_fiber_drop(fiber_id)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn wasmtime_core_fiber_drop_all(mut store: WasmtimeStoreContextMut<'_>) {
++    store.data_mut().fiber_results.clear();
++    store.core_fiber_drop_all();
++}
+diff --git a/crates/c-api/src/lib.rs b/crates/c-api/src/lib.rs
+index 507dfc1..9c98d62 100644
+--- a/crates/c-api/src/lib.rs
++++ b/crates/c-api/src/lib.rs
+@@ -90,6 +90,10 @@ pub use crate::structref::*;
+ mod r#async;
+ #[cfg(feature = "async")]
+ pub use crate::r#async::*;
++#[cfg(feature = "async")]
++mod fiber;
++#[cfg(feature = "async")]
++pub use crate::fiber::*;
+ 
+ #[cfg(feature = "wasi")]
+ mod wasi;
+diff --git a/crates/c-api/src/store.rs b/crates/c-api/src/store.rs
+index 8380cf9..764d100 100644
+--- a/crates/c-api/src/store.rs
++++ b/crates/c-api/src/store.rs
+@@ -101,6 +101,9 @@ pub struct WasmtimeStoreData {
+     pub store_limits: StoreLimits,
+     /// The embedder's say over linear memory, beside `store_limits`.
+     memory_hook: Option<MemoryHook>,
++    /// Result slots for suspended core-module fibers.
++    #[cfg(feature = "async")]
++    pub(crate) fiber_results: std::collections::HashMap<u64, crate::FiberResultSlot>,
+ }
+ 
+ /// Asked before a linear memory takes more bytes.
+@@ -249,6 +252,8 @@ pub extern "C" fn wasmtime_store_new(
+                 wasm_val_storage: Vec::new(),
+                 store_limits: StoreLimits::default(),
+                 memory_hook: None,
++                #[cfg(feature = "async")]
++                fiber_results: std::collections::HashMap::new(),
+             },
+         ),
+     })
+diff --git a/crates/wasmtime/src/runtime/fiber.rs b/crates/wasmtime/src/runtime/fiber.rs
+index 3f8676d..0d86038 100644
+--- a/crates/wasmtime/src/runtime/fiber.rs
++++ b/crates/wasmtime/src/runtime/fiber.rs
+@@ -102,6 +102,10 @@ pub(crate) struct AsyncState {
+     /// yielding) which requires that wasm is executed on a fiber, thus async
+     /// entrypoints are required.
+     pub(crate) async_required: bool,
++
++    /// Suspended core-module fibers owned by this store, keyed by id.
++    core_fibers: alloc::collections::BTreeMap<u64, StoreFiber<'static>>,
++    next_core_fiber: u64,
+ }
+ 
+ // SAFETY: it's known that `std::task::Context` is neither `Send` nor `Sync`,
+@@ -123,6 +127,8 @@ impl Default for AsyncState {
+             live_fibers: 0,
+             max_fibers: 64,
+             async_required: false,
++            core_fibers: alloc::collections::BTreeMap::new(),
++            next_core_fiber: 0,
+         }
+     }
+ }
+@@ -137,6 +143,18 @@ impl AsyncState {
+     pub(crate) fn can_block(&mut self) -> bool {
+         self.current_future_cx.is_some()
+     }
++
++    #[cfg(all(feature = "component-model-async", feature = "gc"))]
++    pub(crate) fn trace_core_fiber_roots(
++        &mut self,
++        modules: &ModuleRegistry,
++        unwind: &dyn Unwind,
++        gc_roots_list: &mut GcRootsList,
++    ) {
++        for fiber in self.core_fibers.values_mut() {
++            fiber.trace_gc_roots(modules, unwind, gc_roots_list);
++        }
++    }
+ }
+ 
+ /// A helper structure used to block a fiber.
+@@ -415,7 +433,6 @@ pub(crate) enum StoreFiberYield {
+     /// Indicates the fiber does _not_ need exclusive access across the
+     /// suspend/resume interval, meaning the store may be used as needed until
+     /// the fiber is resumed.
+-    #[cfg(feature = "component-model-async")]
+     ReleaseStore,
+ }
+ 
+@@ -1014,6 +1031,8 @@ impl<'b> Future for FiberFuture<'_, 'b> {
+                 OnRelease::ReturnPending => Poll::Pending,
+                 OnRelease::ReturnReady => Poll::Ready(Ok(me.fiber.take())),
+             },
++            #[cfg(not(feature = "component-model-async"))]
++            Err(StoreFiberYield::ReleaseStore) => Poll::Pending,
+         }
+     }
+ }
+@@ -1045,3 +1064,102 @@ unsafe fn change_context_lifetime<'a, 'b>(cx: &'a mut Context<'_>) -> &'a mut Co
+     // SAFETY: See the function documentation, this is not safe in general.
+     unsafe { mem::transmute::<&mut Context<'_>, &mut Context<'b>>(cx) }
+ }
++
++impl StoreOpaque {
++    /// Unwind and free all suspended core fibers owned by this store.
++    pub(crate) fn dispose_core_fibers(&mut self) {
++        while let Some((_, mut fiber)) = self.fiber_async_state_mut().core_fibers.pop_first() {
++            fiber.dispose(self);
++        }
++    }
++}
++
++impl<T: 'static> StoreContextMut<'_, T> {
++    /// Start `fun` on a new cooperative fiber owned by this store.
++    /// Returns `Ok(None)` if it finished, or `Ok(Some(id))` if it suspended.
++    #[doc(hidden)]
++    pub fn core_fiber_start(
++        &mut self,
++        fun: impl FnOnce(StoreContextMut<'_, T>) -> Result<()> + Send + Sync + 'static,
++    ) -> Result<Option<u64>> {
++        // SAFETY: `Store<T>` keeps `StoreInner<T>` behind a `Box` at a stable
++        // address; `Store::run_manual_drop_routines` disposes all remaining
++        // core fibers before the store is dropped, and every resume passes
++        // this store.
++        let inner: &'static mut crate::store::StoreInner<T> =
++            unsafe { &mut *(self.0 as *mut crate::store::StoreInner<T>) };
++        let fiber = unsafe { make_fiber_unchecked(inner, move |s| fun(StoreContextMut(s)))? };
++        self.step_core_fiber(None, fiber)
++    }
++
++    /// Resume a previously suspended core fiber by `id`.
++    /// Returns `Ok(None)` if it finished, or `Ok(Some(id))` if it suspended again.
++    #[doc(hidden)]
++    pub fn core_fiber_resume(&mut self, id: u64) -> Result<Option<u64>> {
++        let fiber = self
++            .0
++            .fiber_async_state_mut()
++            .core_fibers
++            .remove(&id)
++            .ok_or_else(|| format_err!("unknown fiber"))?;
++        self.step_core_fiber(Some(id), fiber)
++    }
++
++    fn step_core_fiber(
++        &mut self,
++        existing_id: Option<u64>,
++        mut fiber: StoreFiber<'static>,
++    ) -> Result<Option<u64>> {
++        let waker = core::task::Waker::noop();
++        let mut cx = Context::from_waker(waker);
++        let cx_static: &mut Context<'static> = unsafe { change_context_lifetime(&mut cx) };
++        let opaque = self.0.as_store_opaque();
++        match resume_fiber(opaque, &mut fiber, Ok(NonNull::from(cx_static))) {
++            Ok(Ok(())) => Ok(None),
++            Ok(Err(e)) => Err(e),
++            Err(StoreFiberYield::ReleaseStore) => {
++                let state = opaque.fiber_async_state_mut();
++                let id = match existing_id {
++                    Some(id) => id,
++                    None => {
++                        state.next_core_fiber += 1;
++                        state.next_core_fiber
++                    }
++                };
++                state.core_fibers.insert(id, fiber);
++                Ok(Some(id))
++            }
++            Err(StoreFiberYield::KeepStore) => {
++                let _ = fiber.dispose(opaque);
++                bail!("unexpected async wait inside core fiber");
++            }
++        }
++    }
++
++    /// Suspend the currently executing core fiber, releasing the store.
++    /// Returns `Err` if the fiber was disposed/dropped or called outside a fiber.
++    #[doc(hidden)]
++    pub fn core_fiber_suspend(&mut self) -> Result<()> {
++        if !self.0.can_block() {
++            bail!("cannot suspend outside a core fiber");
++        }
++        self.0
++            .with_blocking(|_store, cx| cx.suspend(StoreFiberYield::ReleaseStore))
++    }
++
++    /// Unwind and free one suspended core fiber without trapping the store.
++    #[doc(hidden)]
++    pub fn core_fiber_drop(&mut self, id: u64) -> bool {
++        let Some(mut fiber) = self.0.fiber_async_state_mut().core_fibers.remove(&id) else {
++            return false;
++        };
++        fiber.dispose(self.0.as_store_opaque());
++        true
++    }
++
++    /// Unwind and free all suspended core fibers in this store.
++    #[doc(hidden)]
++    pub fn core_fiber_drop_all(&mut self) {
++        self.0.dispose_core_fibers();
++    }
++}
+diff --git a/crates/wasmtime/src/runtime/store.rs b/crates/wasmtime/src/runtime/store.rs
+index 5d2dc8e..b3a04a9 100644
+--- a/crates/wasmtime/src/runtime/store.rs
++++ b/crates/wasmtime/src/runtime/store.rs
+@@ -869,6 +869,8 @@ impl<T> Store<T> {
+     }
+ 
+     fn run_manual_drop_routines(&mut self) {
++        #[cfg(feature = "async")]
++        self.inner.dispose_core_fibers();
+         StoreData::run_manual_drop_routines(StoreContextMut(&mut self.inner));
+ 
+         // Ensure all fiber stacks, even cached ones, are all flushed out to the
+diff --git a/crates/wasmtime/src/runtime/store/gc.rs b/crates/wasmtime/src/runtime/store/gc.rs
+index f9a3812..d7a42e8 100644
+--- a/crates/wasmtime/src/runtime/store/gc.rs
++++ b/crates/wasmtime/src/runtime/store/gc.rs
+@@ -817,6 +817,17 @@ impl StoreOpaque {
+                 .trace_fiber_roots(modules, unwind, gc_roots_list);
+         }
+ 
++        #[cfg(all(feature = "component-model-async", feature = "gc"))]
++        {
++            let unwind = self.unwinder();
++            let StoreOpaque {
++                modules,
++                async_state,
++                ..
++            } = self;
++            async_state.trace_core_fiber_roots(modules, unwind, gc_roots_list);
++        }
++
+         log::trace!("End trace GC roots :: Wasm stack");
+     }
+ 

@@ -194,6 +194,25 @@ wasmtime_store_memory_hook(wasmtime_store_t *store,
                            bool (*growing)(void *data, size_t current, size_t desired),
                            void (*failed)(void *data, size_t bytes), void *data);
 
+/* Cooperative core-module fibers (scripts/wasmtime-patches, 0012): weak, so
+ * an unpatched library links and answers `unavailable` (fibers_available()). */
+#ifndef WASMTIME_FIBER_DONE
+#define WASMTIME_FIBER_DONE 0
+#define WASMTIME_FIBER_SUSPENDED 1
+#endif
+__attribute__((weak)) void wasmtime_store_set_max_fibers(wasmtime_context_t *store,
+                                                         uint32_t max_fibers);
+__attribute__((weak)) wasmtime_error_t *
+wasmtime_core_fiber_start(wasmtime_context_t *store, const wasmtime_func_t *func,
+                          wasmtime_val_raw_t *vals, size_t nvals, uint64_t *fiber_id_out,
+                          uint8_t *status_out, wasm_trap_t **trap_out);
+__attribute__((weak)) wasmtime_error_t *
+wasmtime_core_fiber_resume(wasmtime_context_t *store, uint64_t fiber_id, wasmtime_val_raw_t *vals,
+                           size_t nvals, uint8_t *status_out, wasm_trap_t **trap_out);
+__attribute__((weak)) bool wasmtime_core_fiber_suspend(wasmtime_context_t *store);
+__attribute__((weak)) bool wasmtime_core_fiber_drop(wasmtime_context_t *store, uint64_t fiber_id);
+__attribute__((weak)) void wasmtime_core_fiber_drop_all(wasmtime_context_t *store);
+
 #define EPOCH_TICK_NS (10 * 1000 * 1000) /* 10 ms */
 /* Fuel for instantiating a metered module when none is given, beside the
  * unit per byte of memory (nif_instantiate.c, give_init_fuel). */
@@ -306,6 +325,13 @@ typedef struct chunk {
   size_t len, off; /* off: what stdin already consumed */
   struct chunk *next;
 } chunk_t;
+/* Result metadata for one suspended core fiber (worker thread only). */
+typedef struct fiber_meta {
+  uint64_t id;
+  uint8_t result_kinds[MAX_VALS];
+  size_t nresults;
+  struct fiber_meta *next;
+} fiber_meta_t;
 /* One guest instance. `mu` guards every field below unless a comment says
  * otherwise; `cv` is the one condition variable, broadcast whenever a
  * waiter's condition may have changed (a request queued, a host reply,
@@ -377,6 +403,17 @@ typedef struct instance {
   volatile int interrupt;
   int interrupted_fired; /* worker only: the interrupt flag ended the request */
   int clock_refused;     /* worker only: the guest read a clock `clocks` refuses */
+
+  /* Cooperative core-module fibers (nif_fiber.c, worker thread only except
+   * envs freed in instance_dtor). */
+  struct {
+    int active;           /* 1 while running on a core fiber */
+    ErlNifEnv *yield_env; /* holds Payload of {suspend, Payload} */
+    ERL_NIF_TERM yield_val;
+    ErlNifEnv *reply_env; /* holds Reply passed to resume_fiber */
+    ERL_NIF_TERM reply;
+    fiber_meta_t *live; /* suspended fibers' result signatures */
+  } fiber;
 
   /* The Wasmtime objects. Worker thread while running, mu holder otherwise. */
   struct {
@@ -570,6 +607,9 @@ int channels_available(void);
 int budget_available(void);
 void budget_attach(instance_t *inst);
 void budget_release(instance_t *inst);
+int fibers_available(void);
+void fibers_free(instance_t *inst);
+ERL_NIF_TERM do_fiber_request(instance_t *inst, req_t *req, ErlNifEnv *out);
 ERL_NIF_TERM nif_set_page_limit(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
 ERL_NIF_TERM nif_page_usage(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]);
 int host_streams_available(void);
@@ -616,7 +656,7 @@ ERL_NIF_TERM do_instantiate(instance_t *inst, req_t *req, ErlNifEnv *out);
 ERL_NIF_TERM do_call(instance_t *inst, req_t *req, ErlNifEnv *out);
 ERL_NIF_TERM outcome(instance_t *inst, ErlNifEnv *out, wasmtime_error_t *e, wasm_trap_t *trap,
                      const char *cls);
-enum host_status { HOST_OK, HOST_INTERRUPTED, HOST_FAILED };
+enum host_status { HOST_OK, HOST_INTERRUPTED, HOST_FAILED, HOST_FIBER_ABORT };
 enum host_status host_exchange(instance_t *inst, hostfn_t *fn, ErlNifEnv *menv, ERL_NIF_TERM args,
                                ERL_NIF_TERM *results, const char **fail);
 wasm_trap_t *host_outcome(instance_t *inst, const hostfn_t *fn, enum host_status st,

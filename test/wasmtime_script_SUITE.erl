@@ -343,6 +343,18 @@ start_refusals(_) ->
     {error, {unknown_root, nowhere, [scratch]}} = ?W:start_link(?A, #{root => nowhere}),
     {error, {invalid_limits, [max_depth]}} = ?W:start_link(?A, #{limits => #{max_depth => 10}}),
     {error, {artifact_failed, #{class := adapter}}} = ?W:start_link(?A, #{fail => true}),
+    {error, {bad_option, artifact_timeout, 0}} = ?W:start_link(?A, #{artifact_timeout => 0}),
+    {error, {artifact_failed, #{class := worker, kind := timeout}}} =
+        ?W:start_link(?A, #{hang => true, artifact_timeout => 50}),
+    {error, {artifact_failed, #{class := worker, kind := crashed}}} =
+        ?W:start_link(?A, #{crash => true}),
+    {error, {artifact_failed, #{class := adapter, kind := adapter_failure}}} =
+        ?W:start_link(?A, #{bad_return => true}),
+    %% a module loaded via wasmtime:load/1 in artifact/1 stays claimed by the worker
+    {ok, Cached} = ?W:start_link(?A, #{cached => true}),
+    1 = wasmtime_module_cache:claims(Cached),
+    {ok, #{values := [2]}} = ?W:run(Cached, #{}),
+    ok = ?W:stop(Cached),
     {error, {artifact_failed, #{kind := adapter_failure}}} =
         ?W:start_link(wasmtime_javascript_command, #{}),
     {error, {artifact_failed, #{ctx := #{reason := enoent}}}} =

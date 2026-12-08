@@ -12,7 +12,7 @@
 -moduledoc false.
 -behaviour(gen_server).
 
--export([start_link/0, load/2, unload/1, resident/0, claims/1]).
+-export([start_link/0, load/2, unload/1, resident/0, claims/1, transfer_claims/2]).
 -export([prepared/1, source/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -84,6 +84,15 @@ resident() -> gen_server:call(?SERVER, resident, ?CALL_TIMEOUT).
 -doc "How many claims a process holds, over all modules.".
 -spec claims(pid()) -> non_neg_integer().
 claims(Pid) -> gen_server:call(?SERVER, {claims, Pid}, ?CALL_TIMEOUT).
+
+-doc "Move all module claims held by `FromPid` to `ToPid` atomically.".
+-spec transfer_claims(pid(), pid()) -> ok.
+transfer_claims(FromPid, ToPid) ->
+    try
+        gen_server:call(?SERVER, {transfer_claims, FromPid, ToPid}, ?CALL_TIMEOUT)
+    catch
+        exit:{noproc, _} -> ok
+    end.
 
 -doc "The bytes and compile options a resident module was loaded from.".
 -spec source(wasmtime:module_ref()) -> {ok, binary(), map()} | error.
@@ -171,7 +180,9 @@ handle_call(resident, _From, #state{resident = Resident} = S) ->
     {reply, map_size(Resident), S};
 handle_call({claims, Pid}, _From, #state{claims = Claims} = S) ->
     {_, Held} = maps:get(Pid, Claims, {undefined, #{}}),
-    {reply, lists:sum(maps:values(Held)), S}.
+    {reply, lists:sum(maps:values(Held)), S};
+handle_call({transfer_claims, FromPid, ToPid}, _From, S) ->
+    {reply, ok, do_transfer_claims(FromPid, ToPid, S)}.
 
 handle_cast(_Msg, S) -> {noreply, S}.
 
@@ -261,6 +272,23 @@ claim(Pid, Key, S) ->
     #state{claims = Claims} = S1 = watch(Pid, S),
     {Mon, Held} = maps:get(Pid, Claims),
     S1#state{claims = Claims#{Pid := {Mon, maps:update_with(Key, fun(N) -> N + 1 end, 1, Held)}}}.
+
+do_transfer_claims(Pid, Pid, S) ->
+    S;
+do_transfer_claims(FromPid, ToPid, #state{claims = Claims} = S) ->
+    case maps:take(FromPid, Claims) of
+        {{FromMon, Held}, Rest} when map_size(Held) > 0 ->
+            demonitor(FromMon, [flush]),
+            #state{claims = Claims1} = S1 = watch(ToPid, S#state{claims = Rest}),
+            {ToMon, ToHeld} = maps:get(ToPid, Claims1),
+            Merged = maps:merge_with(fun(_K, A, B) -> A + B end, ToHeld, Held),
+            S1#state{claims = Claims1#{ToPid := {ToMon, Merged}}};
+        {{FromMon, _Empty}, Rest} ->
+            demonitor(FromMon, [flush]),
+            S#state{claims = Rest};
+        error ->
+            S
+    end.
 
 %% One claim of Pid on Key goes; a process that holds none is not charged.
 unclaim(Pid, Key, #state{claims = Claims} = S) ->

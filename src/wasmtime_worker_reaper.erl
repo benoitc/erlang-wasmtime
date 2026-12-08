@@ -107,9 +107,8 @@ call(Request, Without) ->
 init([]) ->
     process_flag(trap_exit, true),
     Given = application:get_env(erlang_wasmtime, reaper_options, #{}),
-    Unknown = maps:keys(maps:without(maps:keys(?DEFAULTS), Given)),
-    case Unknown of
-        [] ->
+    case validate_options(Given) of
+        {ok, Options} ->
             Roots =
                 case application:get_env(erlang_wasmtime, scratch_roots) of
                     {ok, Configured} when is_map(Configured) ->
@@ -117,10 +116,30 @@ init([]) ->
                     _ ->
                         #{}
                 end,
-            State = #state{options = maps:merge(?DEFAULTS, Given), roots = Roots},
-            {ok, State, {continue, sweep}};
-        _ ->
-            {stop, {unknown_reaper_option, Unknown}}
+            {ok, #state{options = Options, roots = Roots}, {continue, sweep}};
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+validate_options(Given) when not is_map(Given) ->
+    {error, {invalid_reaper_options, Given}};
+validate_options(Given) ->
+    case maps:keys(maps:without(maps:keys(?DEFAULTS), Given)) of
+        [] -> check_option_values(maps:merge(?DEFAULTS, Given));
+        Unknown -> {error, {unknown_reaper_option, Unknown}}
+    end.
+
+check_option_values(
+    #{max_cleanup_jobs := Jobs, cleanup_queue_len := Queue, cleanup_timeout := Timeout} = Options
+) ->
+    Checks = [
+        {max_cleanup_jobs, Jobs, is_integer(Jobs) andalso Jobs > 0},
+        {cleanup_queue_len, Queue, is_integer(Queue) andalso Queue >= 0},
+        {cleanup_timeout, Timeout, is_integer(Timeout) andalso Timeout > 0}
+    ],
+    case [{K, V} || {K, V, false} <- Checks] of
+        [] -> {ok, Options};
+        [{K, V} | _] -> {error, {invalid_reaper_option, K, V}}
     end.
 
 %% What earlier runs left in the configured roots, which only this node may

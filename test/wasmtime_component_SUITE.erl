@@ -801,14 +801,14 @@ describe_and_check(Config) ->
             1
         ]
     ),
-    {error, #{class := link, kind := argument_arity}} =
+    {error, #{class := invalid, kind := bad_argument}} =
         wasmtime_component:check({[u32, u32], u32}, [1]),
-    {error, #{class := link, kind := argument_type}} =
+    {error, #{class := invalid, kind := bad_argument}} =
         wasmtime_component:check({[u8], none}, [256]),
-    {error, #{class := link, kind := argument_type}} =
+    {error, #{class := invalid, kind := bad_argument}} =
         wasmtime_component:check({[string], none}, [<<16#FF>>]),
-    {error, #{class := link, kind := argument_type}} =
+    {error, #{class := invalid, kind := bad_argument}} =
         wasmtime_component:check({[char], none}, [16#D800]),
-    {error, #{class := link, kind := argument_type}} =
+    {error, #{class := invalid, kind := bad_argument}} =
         wasmtime_component:check({[{enum, [~"a"]}], none}, [~"b"]),
     ok.

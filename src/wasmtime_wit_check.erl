@@ -10,16 +10,21 @@ check(Descs, Values) when is_list(Descs), is_list(Values) ->
     case length(Descs) =:= length(Values) of
         false ->
             wasmtime_error:new(
-                link,
-                argument_arity,
-                ~"argument count does not match the function signature",
-                #{expected => length(Descs), got => length(Values)}
+                invalid,
+                bad_argument,
+                ~"wrong number of arguments",
+                #{path => [], expected => length(Descs), got => length(Values)}
             );
         true ->
             check_params(Descs, Values, 0)
     end;
-check(_Descs, _Values) ->
-    wasmtime_error:new(link, argument_type, ~"arguments must be a list").
+check(Descs, Values) ->
+    wasmtime_error:new(
+        invalid,
+        bad_argument,
+        ~"the arguments are not a list",
+        #{path => [], expected => length(Descs), got => Values}
+    ).
 
 check_params([D | Ds], [V | Vs], Idx) ->
     case valid(D, V) of
@@ -27,10 +32,10 @@ check_params([D | Ds], [V | Vs], Idx) ->
             check_params(Ds, Vs, Idx + 1);
         false ->
             wasmtime_error:new(
-                link,
-                argument_type,
+                invalid,
+                bad_argument,
                 ~"argument does not fit the declared WIT type",
-                #{index => Idx, expected => D}
+                #{path => [Idx], expected => D, got => V}
             )
     end;
 check_params([], [], _Idx) ->

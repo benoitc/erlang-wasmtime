@@ -17,8 +17,12 @@
     snapshot_info_and_holders/1,
     save_and_load/1,
     load_refuses/1,
+    encode_and_decode/1,
+    snapshot_storage_file/1,
+    snapshot_storage_custom_and_none/1,
     worker_restores_per_request/1
 ]).
+-export([get/2, put/3, delete/2, purge/1]).
 
 all() ->
     [
@@ -34,6 +38,9 @@ all() ->
         snapshot_info_and_holders,
         save_and_load,
         load_refuses,
+        encode_and_decode,
+        snapshot_storage_file,
+        snapshot_storage_custom_and_none,
         worker_restores_per_request
     ].
 
@@ -237,6 +244,126 @@ load_refuses(Config) ->
     {error, #{class := malformed, kind := snapshot_not_read}} = wasmtime:load_snapshot(
         Junk, loaded()
     ),
+    ok.
+
+encode_and_decode(_) ->
+    Mod = loaded(),
+    {ok, Image} = wasmtime:snapshot(init_instance(), #{version => ~"9", compatibility_key => k9}),
+    {ok, Bin} = wasmtime:encode_snapshot(Image),
+    {ok, Decoded} = wasmtime:decode_snapshot(Bin, Mod),
+    #{version := ~"9"} = wasmtime:snapshot_info(Decoded),
+    {ok, Fresh} = wasmtime:restore(Decoded, imports(0), #{compatibility_key => k9}),
+    {ok, [40]} = wasmtime:call(Fresh, ~"n", []),
+    {ok, [77]} = wasmtime:call(Fresh, ~"peek", []),
+    %% Corrupted byte fails digest check before decompression
+    Last = byte_size(Bin) - 1,
+    <<Prefix:Last/binary, Tail:8>> = Bin,
+    Corrupt = <<Prefix/binary, (Tail bxor 16#FF):8>>,
+    {error, #{class := malformed, kind := snapshot_not_read}} =
+        wasmtime:decode_snapshot(Corrupt, Mod),
+    {error, #{class := malformed, kind := snapshot_not_read}} =
+        wasmtime:decode_snapshot(~"short", Mod),
+    {ok, Other} = wasmtime:load({wat, ~"(module (memory 1))"}),
+    {error, #{class := invalid, kind := snapshot_incompatible}} =
+        wasmtime:decode_snapshot(Bin, Other),
+    {ok, Compiled} = wasmtime:compile({wat, wat()}),
+    {error, #{class := invalid, kind := module_not_loaded}} =
+        wasmtime:decode_snapshot(Bin, Compiled),
+    %% Large snapshot (> 4 KiB) exercises zlib compression path
+    BigInit = init_instance(),
+    ok = wasmtime:write_memory(BigInit, 2048, binary:copy(~"abcd", 2048)),
+    {ok, BigImage} = wasmtime:snapshot(BigInit),
+    {ok, BigBin} = wasmtime:encode_snapshot(BigImage),
+    {ok, BigDecoded} = wasmtime:decode_snapshot(BigBin, Mod),
+    {ok, BigRestored} = wasmtime:restore(BigDecoded, imports(0), #{}),
+    {ok, ~"abcd"} = wasmtime:read_memory(BigRestored, 2048, 4),
+    ok.
+
+snapshot_storage_file(Config) ->
+    Dir = filename:join(proplists:get_value(priv_dir, Config), "snap_store"),
+    Opts = #{dir => Dir, max_bytes => 200},
+    true = is_list(wasmtime_snapshot_storage_file:dir(Opts)),
+    undefined = wasmtime_snapshot_storage_file:dir(#{dir => 123}),
+    200 = wasmtime_snapshot_storage_file:max_bytes(Opts),
+    %% Purge on a missing directory does not create it
+    ok = wasmtime_snapshot_storage_file:purge(Opts),
+    false = filelib:is_dir(Dir),
+    miss = wasmtime_snapshot_storage_file:get(~"k1", Opts),
+    Payload1 = binary:copy(~"1", 120),
+    Payload2 = binary:copy(~"2", 120),
+    ok = wasmtime_snapshot_storage_file:put(~"k1", Payload1, Opts),
+    {ok, Payload1} = wasmtime_snapshot_storage_file:get(~"k1", Opts),
+    %% Second write pushes total over 200 bytes and evicts k1 while keeping k2
+    timer:sleep(1100),
+    ok = wasmtime_snapshot_storage_file:put(~"k2", Payload2, Opts),
+    miss = wasmtime_snapshot_storage_file:get(~"k1", Opts),
+    {ok, Payload2} = wasmtime_snapshot_storage_file:get(~"k2", Opts),
+    ok = wasmtime_snapshot_storage_file:delete(~"k2", Opts),
+    miss = wasmtime_snapshot_storage_file:get(~"k2", Opts),
+    ok = wasmtime_snapshot_storage_file:put(~"k3", Payload1, Opts),
+    ok = wasmtime_snapshot_storage_file:purge(Opts),
+    miss = wasmtime_snapshot_storage_file:get(~"k3", Opts),
+    %% World-writable directory is refused
+    BadDir = filename:join(proplists:get_value(priv_dir, Config), "world_writable"),
+    ok = filelib:ensure_path(BadDir),
+    ok = file:change_mode(BadDir, 8#777),
+    try
+        {error, no_directory} = wasmtime_snapshot_storage_file:put(~"k", ~"v", #{dir => BadDir}),
+        miss = wasmtime_snapshot_storage_file:get(~"k", #{dir => BadDir})
+    after
+        _ = file:change_mode(BadDir, 8#700)
+    end,
+    ok.
+
+snapshot_storage_custom_and_none(_) ->
+    Mod = loaded(),
+    {ok, Image} = wasmtime:snapshot(init_instance()),
+    Tab = ets:new(snap_test, [set, public]),
+    Saved = application:get_env(erlang_wasmtime, snapshot_storage),
+    try
+        application:set_env(erlang_wasmtime, snapshot_storage, none),
+        miss = wasmtime_snapshot_storage:load(~"k", Mod),
+        ok = wasmtime_snapshot_storage:store(~"k", Image),
+        miss = wasmtime_snapshot_storage:load(~"k", Mod),
+        application:set_env(erlang_wasmtime, snapshot_storage, {?MODULE, #{table => Tab}}),
+        miss = wasmtime_snapshot_storage:load(~"k", Mod),
+        ok = wasmtime_snapshot_storage:store(~"k", Image),
+        {ok, Loaded} = wasmtime_snapshot_storage:load(~"k", Mod),
+        {ok, Fresh} = wasmtime:restore(Loaded, imports(0), #{}),
+        {ok, [40]} = wasmtime:call(Fresh, ~"n", []),
+        %% Crashing backend is treated as a miss / ignored store
+        application:set_env(erlang_wasmtime, snapshot_storage, {?MODULE, crash}),
+        miss = wasmtime_snapshot_storage:load(~"k", Mod),
+        ok = wasmtime_snapshot_storage:store(~"k", Image)
+    after
+        ets:delete(Tab),
+        case Saved of
+            undefined -> application:unset_env(erlang_wasmtime, snapshot_storage);
+            {ok, V} -> application:set_env(erlang_wasmtime, snapshot_storage, V)
+        end
+    end,
+    ok.
+
+get(Key, #{table := Tab}) ->
+    case ets:lookup(Tab, Key) of
+        [{Key, Bin}] -> {ok, Bin};
+        [] -> miss
+    end;
+get(_, crash) ->
+    error(boom).
+
+put(Key, Bin, #{table := Tab}) ->
+    true = ets:insert(Tab, {Key, Bin}),
+    ok;
+put(_, _, crash) ->
+    error(boom).
+
+delete(Key, #{table := Tab}) ->
+    ets:delete(Tab, Key),
+    ok.
+
+purge(#{table := Tab}) ->
+    ets:delete_all_objects(Tab),
     ok.
 
 %% The use it is for: initialize once, give every request a restored instance.

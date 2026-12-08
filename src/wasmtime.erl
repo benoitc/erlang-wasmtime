@@ -79,6 +79,8 @@ on an instance at a time; concurrent callers are queued.
     snapshot/1, snapshot/2,
     restore/3,
     snapshot_info/1,
+    encode_snapshot/1,
+    decode_snapshot/2,
     save_snapshot/2,
     load_snapshot/2,
     acquire/1,
@@ -139,7 +141,7 @@ on an instance at a time; concurrent callers are queued.
     resource_limit = infinity :: non_neg_integer() | infinity,
     %% `stdout` and `stderr` given as a pid, device or fun, and the `stream`
     %% process for what has no sink
-    sinks = #{} :: wasmtime_wasi_config:sinks(),
+    sinks = #{} :: wasmtime_wasi_opts:sinks(),
     stream :: pid() | undefined,
     %% sends the component's HTTP requests, in the process serving it
     transport = none :: none | wasmtime_http_transport:settings()
@@ -991,7 +993,7 @@ Log = fun(_Ctx, [N]) -> logger:info("got ~p", [N]), {ok, []} end,
 -spec instantiate(module_ref(), imports(), options()) -> {ok, instance()} | error().
 instantiate(Mod, Imports0, Opts0) when is_map(Imports0), is_map(Opts0) ->
     maybe
-        {ok, Imports1, Opts} ?= wasmtime_wasi_config:take_imports(Imports0, Opts0),
+        {ok, Imports1, Opts} ?= wasmtime_wasi_opts:take_imports(Imports0, Opts0),
         Imports = root_imports(Mod, Imports1),
         ok ?= check_options(Opts),
         ok ?= check_component_limits(module_kind(Mod), Opts),
@@ -1190,7 +1192,7 @@ snapshot_error(Class, Kind, Msg, Ctx) -> wasmtime_error:new(Class, Kind, Msg, Ct
 do_instantiate(Mod, Imports, Mems, Opts) ->
     maybe
         {ok, Wasi, #{imports := Replaced} = Extra} ?=
-            wasmtime_wasi_config:options(maps:get(wasi, Opts, none), module_kind(Mod)),
+            wasmtime_wasi_opts:options(maps:get(wasi, Opts, none), module_kind(Mod)),
         %% an import the caller gives wins over the one an option makes
         do_instantiate(Mod, maps:merge(Replaced, Imports), Mems, Opts, Wasi, Extra)
     end.
@@ -1725,7 +1727,7 @@ drop_requests(Ref) ->
 %% Bytes of an instance with sinks: to the sink, or else on to the `stream`
 %% process they were meant for.
 streamed(#instance{sinks = Sinks}, Which, Bytes) when is_map_key(Which, Sinks) ->
-    wasmtime_wasi_config:deliver(Sinks, Which, Bytes);
+    wasmtime_wasi_opts:deliver(Sinks, Which, Bytes);
 streamed(#instance{ref = Ref, stream = Stream}, Which, Bytes) ->
     Stream ! {wasmtime_stream, Ref, Which, Bytes},
     ok.
@@ -1887,6 +1889,90 @@ restore(#snapshot{module = Mod}, Imports, Opts) when is_map(Imports), is_map(Opt
 snapshot_info(#snapshot{module = Mod, wasm = Wasm, version = Version}) ->
     #{bytes => byte_size(Wasm), module => Mod, version => Version}.
 
+%% Snapshot binary wire format limits (docs/design.md, "Snapshots").
+-define(SNAP_MAGIC, "WTSNAP\0\0").
+-define(SNAP_FORMAT, 1).
+-define(SNAP_CODEC_RAW, 0).
+-define(SNAP_CODEC_ZLIB, 1).
+-define(SNAP_COMPRESS_ABOVE, 4096).
+-define(SNAP_MAX_STORED, (256 bsl 20)).
+-define(SNAP_MAX_INFLATED, (1 bsl 30)).
+
+-doc """
+Encode an image as a binary, as erlang_wasm's `wasm:encode_snapshot/1`.
+
+The binary carries a SHA-256 digest over its stored payload and explicit length
+checks so corrupt or crafted bytes are refused before decompression.
+""".
+-spec encode_snapshot(snapshot()) -> {ok, binary()} | error().
+encode_snapshot(#snapshot{wasm = Wasm, source = Source, version = Version, key = Key}) ->
+    VerBin = term_to_binary(Version),
+    KeyBin = term_to_binary(Key),
+    Body = <<
+        Source:32/binary,
+        (byte_size(VerBin)):32/big,
+        VerBin/binary,
+        (byte_size(KeyBin)):32/big,
+        KeyBin/binary,
+        (byte_size(Wasm)):32/big,
+        Wasm/binary
+    >>,
+    pack_snapshot(Body).
+
+pack_snapshot(Body) ->
+    InflatedLen = byte_size(Body),
+    {Codec, Payload} = compress_snapshot(Body, InflatedLen),
+    PayloadLen = byte_size(Payload),
+    case InflatedLen =< ?SNAP_MAX_INFLATED andalso PayloadLen =< ?SNAP_MAX_STORED of
+        true ->
+            Digest = crypto:hash(sha256, Payload),
+            {ok, <<
+                ?SNAP_MAGIC,
+                ?SNAP_FORMAT:16/big,
+                Codec:8,
+                InflatedLen:32/big,
+                PayloadLen:32/big,
+                Digest:32/binary,
+                Payload/binary
+            >>};
+        false ->
+            snapshot_error(exhaustion, snapshot_too_large, ~"snapshot exceeds the size limit", #{
+                inflated => InflatedLen, stored => PayloadLen
+            })
+    end.
+
+compress_snapshot(Body, Len) when Len > ?SNAP_COMPRESS_ABOVE ->
+    {?SNAP_CODEC_ZLIB, zlib:compress(Body)};
+compress_snapshot(Body, _Len) ->
+    {?SNAP_CODEC_RAW, Body}.
+
+-doc """
+Decode an image from bytes `encode_snapshot/1` gave, for a module from
+`load/1,2`, as erlang_wasm's `wasm:decode_snapshot/2`.
+""".
+-spec decode_snapshot(binary(), module_ref()) -> {ok, snapshot()} | error().
+decode_snapshot(Bin, Mod) when is_binary(Bin) ->
+    maybe
+        {ok, Bytes, CompileOpts} ?= wasmtime_module_cache:source(Mod),
+        {ok, {Source, Version, Key, Wasm}} ?= unpack_snapshot(Bin),
+        true ?= Source =:= crypto:hash(sha256, Bytes),
+        {ok, Image} ?= compile(Wasm, CompileOpts),
+        {ok, #snapshot{module = Image, wasm = Wasm, source = Source, version = Version, key = Key}}
+    else
+        {error, #{}} = Error ->
+            Error;
+        error ->
+            snapshot_error(
+                invalid, module_not_loaded, ~"decode_snapshot/2 needs a module from load/1,2"
+            );
+        false ->
+            snapshot_error(
+                invalid, snapshot_incompatible, ~"the image was captured from another module"
+            );
+        invalid ->
+            snapshot_error(malformed, snapshot_not_read, ~"not a snapshot binary")
+    end.
+
 -doc """
 Write an image to a file, so a later node need not run the initialization
 again. Written to a temporary name and renamed, so a reader never sees half
@@ -1894,13 +1980,15 @@ a file. The directory is as trusted as your release: whoever can write the
 file chooses what a restored instance starts with.
 """.
 -spec save_snapshot(snapshot(), file:name_all()) -> ok | error().
-save_snapshot(#snapshot{wasm = Wasm, source = Source, version = Version, key = Key}, Path) ->
-    Bin = term_to_binary({wasmtime_snapshot, 1, Source, Version, Key, Wasm}, [{compressed, 1}]),
+save_snapshot(#snapshot{} = Snap, Path) ->
     Tmp = [Path, ".tmp-", integer_to_list(erlang:unique_integer([positive]))],
     maybe
+        {ok, Bin} ?= encode_snapshot(Snap),
         ok ?= file:write_file(Tmp, Bin),
         ok ?= file:rename(Tmp, Path)
     else
+        {error, #{}} = Error ->
+            Error;
         {error, Reason} ->
             _ = file:delete(Tmp),
             snapshot_error(link, snapshot_not_written, ~"cannot write the snapshot", #{
@@ -1916,45 +2004,94 @@ the options `Mod` was loaded with.
 """.
 -spec load_snapshot(file:name_all(), module_ref()) -> {ok, snapshot()} | error().
 load_snapshot(Path, Mod) ->
-    maybe
-        {ok, Bin} ?= file:read_file(Path),
-        {ok, Bytes, CompileOpts} ?= wasmtime_module_cache:source(Mod),
-        {wasmtime_snapshot, 1, Source, Version, Key, Wasm} ?= decode_snapshot(Bin),
-        true ?= Source =:= crypto:hash(sha256, Bytes),
-        {ok, Image} ?= compile(Wasm, CompileOpts),
-        {ok, #snapshot{module = Image, wasm = Wasm, source = Source, version = Version, key = Key}}
-    else
-        {error, #{}} = Error ->
-            Error;
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            case decode_snapshot(Bin, Mod) of
+                {ok, _} = Ok ->
+                    Ok;
+                {error, #{kind := snapshot_not_read} = Err} ->
+                    {error, wasmtime_error:add_context(Err, #{path => Path})};
+                {error, _} = Err ->
+                    Err
+            end;
         {error, Reason} ->
             snapshot_error(link, snapshot_not_read, ~"cannot read the snapshot", #{
                 path => Path, reason => Reason
-            });
-        error ->
-            snapshot_error(
-                invalid, module_not_loaded, ~"load_snapshot/2 needs a module from load/1,2"
-            );
-        false ->
-            snapshot_error(
-                invalid, snapshot_incompatible, ~"the image was captured from another module"
-            );
-        _ ->
-            snapshot_error(malformed, snapshot_not_read, ~"not a snapshot file", #{path => Path})
+            })
     end.
 
-%% Decoded with `safe`: a file cannot create atoms or funs. What it holds is
-%% checked by shape here and compiled, so validated, by Wasmtime.
-decode_snapshot(Bin) ->
-    try binary_to_term(Bin, [safe]) of
-        {wasmtime_snapshot, 1, Source, _Version, _Key, Wasm} = Term when
-            is_binary(Source), is_binary(Wasm)
-        ->
-            Term;
-        _ ->
-            invalid
+%% Verify magic, digest, size bounds and fields before compiling Wasm.
+%% Metadata terms are decoded with `safe` so a file cannot create atoms or funs.
+unpack_snapshot(<<
+    ?SNAP_MAGIC,
+    ?SNAP_FORMAT:16/big,
+    Codec:8,
+    InflatedLen:32/big,
+    PayloadLen:32/big,
+    Digest:32/binary,
+    Payload:PayloadLen/binary
+>>) when InflatedLen =< ?SNAP_MAX_INFLATED, PayloadLen =< ?SNAP_MAX_STORED ->
+    case crypto:hash(sha256, Payload) =:= Digest of
+        true -> unpack_body(Codec, InflatedLen, Payload);
+        false -> invalid
+    end;
+unpack_snapshot(_) ->
+    invalid.
+
+unpack_body(?SNAP_CODEC_RAW, InflatedLen, Payload) when byte_size(Payload) =:= InflatedLen ->
+    unpack_fields(Payload);
+unpack_body(?SNAP_CODEC_ZLIB, InflatedLen, Payload) ->
+    try inflate_bounded(Payload, InflatedLen) of
+        {ok, Body} -> unpack_fields(Body);
+        error -> invalid
+    catch
+        _:_ -> invalid
+    end;
+unpack_body(_, _, _) ->
+    invalid.
+
+inflate_bounded(Payload, Limit) ->
+    Z = zlib:open(),
+    try
+        ok = zlib:inflateInit(Z),
+        Result = inflate_chunks(Z, zlib:safeInflate(Z, Payload), Limit, 0, []),
+        _ = zlib:inflateEnd(Z),
+        Result
+    after
+        zlib:close(Z)
+    end.
+
+inflate_chunks(Z, {continue, Chunk}, Limit, AccLen, Acc) ->
+    Len = AccLen + iolist_size(Chunk),
+    case Len > Limit of
+        true -> error;
+        false -> inflate_chunks(Z, zlib:safeInflate(Z, []), Limit, Len, [Chunk | Acc])
+    end;
+inflate_chunks(_Z, {finished, Chunk}, Limit, AccLen, Acc) ->
+    Len = AccLen + iolist_size(Chunk),
+    case Len =:= Limit of
+        true -> {ok, iolist_to_binary(lists:reverse([Chunk | Acc]))};
+        false -> error
+    end.
+
+unpack_fields(<<
+    Source:32/binary,
+    VerLen:32/big,
+    VerBin:VerLen/binary,
+    KeyLen:32/big,
+    KeyBin:KeyLen/binary,
+    WasmLen:32/big,
+    Wasm:WasmLen/binary
+>>) ->
+    try
+        Version = binary_to_term(VerBin, [safe]),
+        Key = binary_to_term(KeyBin, [safe]),
+        {ok, {Source, Version, Key, Wasm}}
     catch
         error:badarg -> invalid
-    end.
+    end;
+unpack_fields(_) ->
+    invalid.
 
 -doc """
 Keep an image alive, as erlang_wasm's `wasm:acquire/1`. Nothing to do here:

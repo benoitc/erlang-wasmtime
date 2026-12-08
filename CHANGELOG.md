@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Full API parity with `erlang_wasm` 0.21.0 and clearer guidance on choosing
+between `erlang_wasm` and `erlang_wasmtime`.
+
+- `wasmtime:encode_snapshot/1` and `wasmtime:decode_snapshot/2` encode and
+  decode core module snapshots in memory with SHA-256 integrity checks and
+  bounded decompression, matching `erlang_wasm`.
+- `wasmtime_snapshot_storage` and `wasmtime_snapshot_storage_file` provide
+  pluggable persistent storage (with a bounded file-backed LRU default) for
+  script worker snapshots, matching `wasm_snapshot_storage` and
+  `wasm_snapshot_storage_file`.
+- `wasmtime_wasi_config:imports/1` and the `config` option on
+  `wasmtime_wasi_preview2`, `wasmtime_wasi_preview3` and `wasmtime_http_serve`
+  provide `wasi:config/store` key-value configuration to components.
+- `wasmtime_component:describe/1` inspects a component's exported and imported
+  WIT signatures without instantiating it, and `wasmtime_component:check/2`
+  validates Erlang arguments against a WIT signature before calling.
+- Documentation (`README.md` and `docs/erlang-wasm.md`) now compares
+  `erlang_wasm` and `erlang_wasmtime` side by side, explains when to use each
+  runtime, and highlights `erlang_wasmtime`'s near-native Cranelift performance.
+
 ## 0.4.0 (2026-12-08)
 
 Wasmtime 51, WASI 0.3, component async and live streams, HTTP serving and

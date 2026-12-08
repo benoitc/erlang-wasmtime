@@ -26,7 +26,8 @@
     error_constructors/1,
     same_errors_on_both_runtimes/1,
     same_responses_on_both_runtimes/1,
-    same_listener_on_both_runtimes/1
+    same_listener_on_both_runtimes/1,
+    same_parity_021_on_both_runtimes/1
 ]).
 
 %% Called as a {Module, Function} host function.
@@ -56,7 +57,8 @@ groups() ->
         {both, [], [
             same_errors_on_both_runtimes,
             same_responses_on_both_runtimes,
-            same_listener_on_both_runtimes
+            same_listener_on_both_runtimes,
+            same_parity_021_on_both_runtimes
         ]}
     ].
 
@@ -99,7 +101,9 @@ manifest() ->
                 {call, 4},
                 {compile, 1},
                 {compile, 2},
+                {decode_snapshot, 2},
                 {destroy, 1},
+                {encode_snapshot, 1},
                 {exports, 1},
                 {format_error, 1},
                 {func_type_of, 2},
@@ -154,6 +158,23 @@ manifest() ->
             {here, wasmtime_limits}},
         {wasm_engine, [{page_limit, 0}, {pages_in_use, 0}, {set_page_limit, 1}, {stats, 0}],
             {here, wasmtime_engine}},
+        {wasm_memory,
+            [
+                {free, 1},
+                {is_mem, 1},
+                {is_shared, 1},
+                {new, 1},
+                {new, 2},
+                {new, 3},
+                {size_bytes, 1},
+                {size_pages, 1}
+            ],
+            {here, wasmtime_memory}},
+        {wasm_memory, [{new_shared, 1}], {deferred, "Threads and shared memories"}},
+        {wasm_snapshot_storage_file,
+            [{delete, 2}, {dir, 1}, {get, 2}, {max_bytes, 1}, {purge, 1}, {put, 3}],
+            {here, wasmtime_snapshot_storage_file}},
+        {wasi_config, [{imports, 1}], {here, wasmtime_wasi_config}},
         {wasm_component,
             [
                 {host_drop, 1},
@@ -169,7 +190,10 @@ manifest() ->
                 {call, 4},
                 {call_async, 4},
                 {call_async, 5},
+                {check, 2},
+                {custom_sections, 1},
                 {decode, 1},
+                {describe, 1},
                 {destroy, 1},
                 {destroy, 2},
                 {drop_resource, 3},
@@ -196,7 +220,19 @@ manifest() ->
                 {host_write, 3}
             ],
             {here, wasmtime_async}},
-        {wasm_component, [{acquire, 1}, {release, 1}, {restore, 3}, {snapshot, 2}],
+        {wasm_component,
+            [
+                {acquire, 1},
+                {decode_snapshot, 2},
+                {encode_snapshot, 1},
+                {image_paths, 1},
+                {instantiation_paths, 2},
+                {load_snapshot, 2},
+                {release, 1},
+                {restore, 3},
+                {save_snapshot, 2},
+                {snapshot, 2}
+            ],
             {deferred, "`preinit/3` for components"}},
         {wasi, [{imports, 1}, {run, 1}, {run, 2}], {here, wasmtime_wasi}},
         {wasi_preview1, [{exit_code, 1}], {here, wasmtime_wasi_preview1}},
@@ -304,6 +340,18 @@ internal(wasm) ->
     [{call_func, 3}, {check_module_bytes, 1}, {extern_sibling, 2}];
 internal(wasm_engine) ->
     all_but([{page_limit, 0}, {pages_in_use, 0}, {set_page_limit, 1}, {stats, 0}]);
+internal(wasm_memory) ->
+    all_but([
+        {free, 1},
+        {is_mem, 1},
+        {is_shared, 1},
+        {new, 1},
+        {new, 2},
+        {new, 3},
+        {new_shared, 1},
+        {size_bytes, 1},
+        {size_pages, 1}
+    ]);
 internal(wasm_async) ->
     all_but([
         {host_close, 1},
@@ -714,3 +762,88 @@ dechunked(Bytes) ->
             <<Data:Size/binary, "\r\n", More/binary>> = Rest,
             <<Data/binary, (dechunked(More))/binary>>
     end.
+
+same_parity_021_on_both_runtimes(Config) ->
+    {ok, _} = application:ensure_all_started(wasm),
+    {ok, _} = application:ensure_all_started(erlang_wasmtime),
+    CompDir = string:replace(?config(data_dir, Config), "parity_SUITE", "component_SUITE"),
+    lists:foreach(
+        fun(Name) ->
+            File = filename:join(unicode:characters_to_list(CompDir), Name ++ ".component.wasm"),
+            {ok, Bin} = file:read_file(File),
+            ?assertEqual(wasm_component:describe(Bin), wasmtime_component:describe(Bin)),
+            ?assertEqual(
+                wasm_component:custom_sections(Bin), wasmtime_component:custom_sections(Bin)
+            )
+        end,
+        ["vectors", "counter", "hostcall", "hostagg"]
+    ),
+    CheckCases = [
+        {{[u8, string, bool], none}, [7, ~"ok", true]},
+        {{[u32, u32], u32}, [1]},
+        {{[u8], none}, [256]},
+        {{[char], none}, [16#D800]},
+        {{[{enum, [~"a"]}], none}, [~"b"]}
+    ],
+    lists:foreach(
+        fun({Sig, Args}) ->
+            ?assertEqual(
+                check_shape(wasm_component:check(Sig, Args)),
+                check_shape(wasmtime_component:check(Sig, Args))
+            )
+        end,
+        CheckCases
+    ),
+    {ok, SnapWat} = wasmtime:wat2wasm(
+        ~"""
+        (module
+          (memory (export "memory") 1)
+          (global $g (mut i32) (i32.const 10))
+          (func (export "inc") (result i32)
+            global.get $g i32.const 1 i32.add global.set $g global.get $g))
+        """
+    ),
+    RunSnap = fun(Rt) ->
+        {ok, Mod} = Rt:load(SnapWat),
+        {ok, Inst} = Rt:instantiate(Mod, #{}, #{snapshotable => true}),
+        {ok, [11]} = Rt:call(Inst, ~"inc", []),
+        {ok, Snap} = Rt:snapshot(Inst, #{version => ~"v1"}),
+        {ok, Enc} = Rt:encode_snapshot(Snap),
+        {ok, Dec} = Rt:decode_snapshot(Enc, Mod),
+        {ok, Inst2} = Rt:restore(Dec, #{}, #{}),
+        {ok, [12]} = Rt:call(Inst2, ~"inc", []),
+        Info = Rt:snapshot_info(Dec),
+        ok = Rt:unload(Mod),
+        #{version := Ver, bytes := Bytes} = Info,
+        {Ver, Bytes > 0}
+    end,
+    ?assertEqual(RunSnap(wasm), RunSnap(wasmtime)),
+    {ok, MemWat} = wasmtime:wat2wasm(
+        ~"""
+        (module
+          (import "env" "mem" (memory 1 4))
+          (func (export "sz") (result i32) memory.size))
+        """
+    ),
+    RunMem = fun(Rt, MemMod) ->
+        {ok, Mod} = Rt:compile(MemWat),
+        {ok, Mem} = MemMod:new(2, 4),
+        true = MemMod:is_mem(Mem),
+        false = MemMod:is_shared(Mem),
+        2 = MemMod:size_pages(Mem),
+        {ok, Inst} = Rt:instantiate(Mod, #{{~"env", ~"mem"} => Mem}, #{}),
+        {ok, [2]} = Rt:call(Inst, ~"sz", []),
+        ok = Rt:write_memory(Inst, 0, ~"hi"),
+        {ok, ~"hi"} = Rt:read_memory(Inst, 0, 2),
+        ok = MemMod:free(Mem),
+        ok
+    end,
+    ?assertEqual(RunMem(wasm, wasm_memory), RunMem(wasmtime, wasmtime_memory)),
+    ?assertEqual(
+        lists:sort(maps:keys(wasi_config:imports(#{~"k" => ~"v"}))),
+        lists:sort(maps:keys(wasmtime_wasi_config:imports(#{~"k" => ~"v"})))
+    ),
+    ok.
+
+check_shape(ok) -> ok;
+check_shape({error, #{class := C, kind := K}}) -> {error, C, K}.

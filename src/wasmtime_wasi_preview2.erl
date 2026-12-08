@@ -37,6 +37,8 @@ options and nothing else.
 - `nn`: a `t:wasmtime_wasi_nn:grant/0`, giving the component `wasi:nn`; for
   `run_command/3` only. Without it a component importing `wasi:nn` is
   refused. See [wasi:nn](wasi-nn.md).
+- `config`: a `t:wasmtime_wasi_config:values/0` map, giving the component
+  `wasi:config/store`.
 - `timeout`, `fuel`, `max_memory_pages`: the limits of `wasmtime_limits`.
 - `compile => true`: do not keep the component in the module cache.
 
@@ -56,6 +58,7 @@ erlang_wasm's `stdout_limit` and `stdin_dir` are refused with
     http_transport => module(),
     http_tls => list(),
     nn => wasmtime_wasi_nn:grant(),
+    config => wasmtime_wasi_config:values(),
     compile => boolean(),
     timeout => timeout(),
     fuel => pos_integer() | infinity,
@@ -139,7 +142,9 @@ run_serve(Component, Request, Options) when is_map(Request), is_map(Options) ->
 with_instance(Component, Options, Adjust, Use) ->
     with_instance(Component, Options, Adjust, #{}, #{}, Use).
 
-with_instance(Component, Options, Adjust, Imports, Extra, Use) ->
+with_instance(Component, Options0, Adjust, Imports0, Extra, Use) ->
+    {ConfigImports, Options} = config_imports(Options0),
+    Imports = maps:merge(ConfigImports, Imports0),
     Known =
         [args, env, preopen, writable, preopens, network, initial_cwd, compile] ++
             [http_max_body_bytes, http_transport, http_tls],
@@ -152,6 +157,11 @@ with_instance(Component, Options, Adjust, Imports, Extra, Use) ->
         Keys ->
             unsupported(Keys)
     end.
+
+config_imports(#{config := Values} = Options) ->
+    {wasmtime_wasi_config:imports(Values), maps:remove(config, Options)};
+config_imports(Options) ->
+    {#{}, Options}.
 
 unsupported(Keys) ->
     wasmtime_error:new(link, unsupported_option, ~"this runtime does not support the option", #{

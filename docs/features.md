@@ -22,13 +22,14 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Pooling allocator | `allocator => pooling` with `instances`, `max_memory`, `keep_resident`; copy-on-write memory images |
 | Explicit teardown | `destroy/1`: stops the instance and frees its store (and pool slot) before returning |
 | Text to binary | `wat2wasm/1` (core modules and components) |
-| Components | compiled, validated, precompiled, pooled like modules; `module_kind/1`; `call/3,4` by `Export` or `Interface#Function`, `{ok, Value}`; erlang_wasm's term mapping for every WIT value; host imports keyed `{Interface, Function}` (raw `{ok, [V]}` funs or erlang_wasm's typed `import_fun/2`); resources as integer handles, `drop_resource/2,3`; see [components](components.md) |
+| Components | compiled, validated, precompiled, pooled like modules; `module_kind/1`; `wasmtime_component:describe/1` and `check/2`; `call/3,4` by `Export` or `Interface#Function`, `{ok, Value}`; erlang_wasm's term mapping for every WIT value; host imports keyed `{Interface, Function}` (raw `{ok, [V]}` funs or erlang_wasm's typed `import_fun/2`); resources as integer handles, `drop_resource/2,3`; see [components](components.md) |
 | WASI 0.3 | linked beside 0.2 for components with a `wasi` option, on libraries with this project's patches (`features/0`, `wasi_p3`): commands through `run/1,2`, the same options, `wasi:http` client under an `http` grant; see [WASI 0.3](wasi-0-3.md) |
 | Streams and futures | a `stream<T>` or `future<T>` parameter or result as a whole value, `T` a boolean, number or string, bounded by `stream_limit`; libraries with this project's patches (`features/0`, `component_streams`); see [components](components.md#pass-streams-and-futures) |
 | Reading streams as they are written | `wasmtime_component:start_async/4,5`, `pump/2` and `wasmtime_async` `host_read/3`, `host_future_await/2`, `host_sink/2,3`, `host_close/1`, one chunk in flight per end; `features/0`, `component_live_streams` |
 | Streams in host functions | a host function returns a stream or future whole, or writes it with `wasmtime_async` `host_stream/1`, `host_future/1`, `host_write/3`, `host_future_resolve/2`, and gets its end of one it is given; `features/0`, `component_host_streams` |
 | Component async | `async func` exports through `call/3,4` and `async func` imports as host functions, on libraries with this project's patches (`features/0`, `component_async`); see [components](components.md) |
 | `wasi:nn` | `wasmtime_wasi_nn`: the `0.2.0-rc-2024-10-28` imports over your backend module, or `nn` on `run_command/3`; see [wasi:nn](wasi-nn.md) |
+| `wasi:config/store` | `wasmtime_wasi_config:imports/1` and the `config` option on `wasmtime_wasi_preview2`, `preview3` and `wasmtime_http_serve` |
 | Host resources | a `resource` in an interface the import map serves is the host's: `wasmtime_component:host_new/2,3`, `host_get/1`, `host_update/2`, `host_drop/1`, `host_live/0`; the guest's drop removes the entry, or calls your `[resource-drop]<name>` fun |
 | WASI 0.2 | for components with a `wasi` option: the same keys as preview 1, `run/1,2`, streamed stdin and stdout, `clocks => monotonic` traps the wall clock (`kind => clock_refused`); `http` grants `wasi:http/outgoing-handler`, to any server or to listed addresses, on full builds; `network` grants `wasi:sockets` the same way; `initial_cwd` |
 | Network grants | erlang_wasm's `wasi_net` form: `connect` and `listen` rules by address prefix and port, `resolve`, `tcp`, `udp`; checked by Wasmtime on every address, and an HTTP request connects to the address that passed; on libraries with this project's patches (`features/0`, `wasi_limits`) |
@@ -53,7 +54,7 @@ feature is missing the runtime says so with an error; it does not approximate.
 | Runtime-only builds | `WASMTIME_RUNTIME_ONLY=1`: no compiler, about 7 MB; `features/0` reports the linked library's capabilities; see [building](building.md) |
 | Source build fallback | a platform without a prebuilt archive compiles the C API itself |
 | WASI preview 1 | args, env, preopened dirs with read or write, stdio to file or inherited; `clocks => monotonic` refuses wall and CPU clocks with `ENOTCAPABLE` |
-| Snapshots | `snapshot/1,2` of an instance made with `snapshotable => true`, `restore/3`, `snapshot_info/1`, `save_snapshot/2`, `load_snapshot/2`, `compatibility_key`; core modules, memories and mutable globals; see [snapshots](snapshots.md) |
+| Snapshots | `snapshot/1,2` of an instance made with `snapshotable => true`, `restore/3`, `snapshot_info/1`, `encode_snapshot/1`, `decode_snapshot/2`, `save_snapshot/2`, `load_snapshot/2`, `wasmtime_snapshot_storage` and `wasmtime_snapshot_storage_file`, `compatibility_key`; core modules, memories and mutable globals; see [snapshots](snapshots.md) |
 | Script workers | `wasmtime_script_worker` (`run/2,3`, `submit/2,3`, `await/3`, `cancel/2`) over an adapter (`wasmtime_worker_adapter`); `wasmtime_javascript_command` and `wasmtime_python_command`; a directory, a deadline and bounded output per request; see [scripting](scripting.md) |
 | Instance linking | `extern/2`: a core function export as another instance's import, signatures checked |
 | erlang_wasm's modules | `wasmtime_wasi`, `wasmtime_wasi_preview1`, `preview2`, `preview3` (running programs), `wasmtime_component` (`instantiate`, `call`, `destroy` and the rest), `wasmtime_actor`; see [switching](erlang-wasm.md) |
@@ -144,7 +145,8 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | `preinit/3` when an init call changed a table | `link`, `table_changed` |
 | `preinit/3` on bytes that are not a module | `malformed`, `malformed` |
 | A call, or a ref of the instance, after `destroy/1` | `link`, `stopped` |
-| A value that does not fit a component type (bad UTF-8, surrogate char, out of range, unknown case or flag, missing field) | `link`, `argument_type` |
+| A value that does not fit a component type (bad UTF-8, surrogate char, out of range, unknown case or flag, missing field) | `link`, `argument_type` (or `invalid`, `bad_argument` from `wasmtime_component:check/2`) |
+| `wasmtime_component:describe/1` on non-wasm, a core module, or a type nested past 64 levels | `malformed`, `not_wasm`, `not_a_component` or `type_too_deep` |
 | A dropped or unknown resource handle | `link`, `badarg` or `argument_type` |
 | An `error-context`; a `stream` or `future` of a compound type or nested in another type; any of them on a library without `component_streams`, or in a host import without `component_host_streams` | `link`, `unsupported_type` |
 | `host_read/3` on a guest that can write nothing before you act; on an end closed or read to its end | `{error, async_deadlock}` or `{error, unknown_end}` |
@@ -158,6 +160,7 @@ Errors have erlang_wasm's shape, `#{class, kind, msg, ctx}`; see
 | A component instance called after it trapped | `trap`, `cannot_enter_component` (the Component Model forbids re-entering it) |
 | `load/1,2` past `max_resident_modules` (256), or without the application | `exhaustion`, `cache_full`; `link`, `not_started` |
 | `snapshot/1,2` on an instance not made for it, or of a module not from `load/1,2`; an image restored or loaded under another key or module | `invalid`, `not_snapshotable`, `module_not_loaded` or `snapshot_incompatible` |
+| `encode_snapshot/1` or `save_snapshot/2` past the snapshot size ceiling (256 MiB stored or 1 GiB inflated); corrupt or truncated snapshot bytes in `decode_snapshot/2` or `load_snapshot/2` | `exhaustion`, `snapshot_too_large`; `malformed`, `snapshot_not_read` |
 | `snapshot/1,2` while a call runs | `link`, `busy` |
 | A `network` or `http` grant, `initial_cwd` or a component limit on a library without the patches, or an `http` grant on a build without `wasi:http` | `link`, `unavailable` |
 | A `network` or `http` grant for a core module | `link`, `unsupported` |

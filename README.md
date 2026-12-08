@@ -1,9 +1,11 @@
 # erlang-wasmtime
 
 Wasmtime bindings for Erlang (also findable as wasmtime-erlang). WebAssembly
-modules run natively through Wasmtime's Cranelift compiler, and a module can
-call Erlang functions when it needs to, the way `erlang-python` lets Python
-call Erlang.
+modules compile to native machine code through Wasmtime's Cranelift compiler
+for near-native execution speed, comparable to a browser WebAssembly engine,
+while running inside Erlang and sharing the same API as
+[erlang_wasm](https://github.com/benoitc/erlang_wasm). A module can call Erlang
+functions when it needs to, the way `erlang-python` lets Python call Erlang.
 
 ```erlang
 {ok, Mod}  = wasmtime:compile({wat, ~"""
@@ -20,6 +22,45 @@ call Erlang.
 Nothing raises for guest failures. Compile, link, trap, WASI and host errors
 all come back as `{error, #{class => ..., kind => ..., msg => ..., ctx => ...}}`, the shape
 erlang_wasm uses.
+
+## Choosing between erlang_wasm and erlang_wasmtime
+
+`erlang_wasmtime` and [erlang_wasm](https://github.com/benoitc/erlang_wasm)
+share the same API, error shape, options, workers and script adapters so an
+application can switch between them in configuration (see
+[Switch to or from erlang_wasm](docs/erlang-wasm.md)). The difference is how
+WebAssembly executes:
+
+| | `erlang_wasm` | `erlang_wasmtime` |
+|---|---|---|
+| Runtime | Pure Erlang (interpreter + optional BEAM/JIT tier) | Wasmtime 51 (Cranelift native code) in a C NIF |
+| Execution speed | Pure BEAM speed; best for light logic and fast Erlang host calls | Near-native speed, comparable to a browser WebAssembly engine |
+| Fault isolation | Isolated inside a BEAM process; a bug cannot crash the VM | NIF in the VM address space; guest traps are terms, but a Wasmtime panic or OOM can stop the node |
+| Preemption and scheduling | Scheduled directly by BEAM reductions | One OS thread per instance; BEAM schedulers never block |
+| Build and deploy | Pure Erlang, no C toolchain or native library | Needs a C compiler at build time (downloads Wasmtime C API, ~15 MB, or ~7 MB runtime-only) |
+| Notable extras | Shared memories (`wasm_memory`), component threads, WASI import maps you can wrap function by function | `preinit/3` with pooling allocator (~0.1 ms CPython restore, ~1.2 ms full request on M4), `.cwasm` precompilation, cooperative core fibers, streams to a process, `interrupt/1` |
+
+### When to use `erlang_wasm`
+
+- You want zero native code: no C compiler in CI, no platform-specific NIFs,
+  and full BEAM process isolation so a runtime bug can never take down the
+  node.
+- Your guests are short-lived, light on CPU, or spend most of their time
+  calling back into Erlang host functions.
+- You need pure-BEAM features `erlang_wasmtime` does not provide: shared linear
+  memories across instances, component cooperative threads, or custom WASI
+  import maps wrapped function by function.
+
+### When to use `erlang_wasmtime`
+
+- You need near-native WebAssembly performance inside Erlang for CPU-heavy
+  guests, interpreters (QuickJS, CPython, Lua), parsers, image or data
+  processing, or booting full guest systems (such as `unkernel_beam`).
+- You want `preinit/3` and the pooling allocator for sub-millisecond cold
+  starts, or `.cwasm` ahead-of-time precompilation and runtime-only nodes.
+- You want the same API as `erlang_wasm` so you can keep `erlang_wasm` as a
+  pure-Erlang fallback or test suite default and turn on `erlang_wasmtime`
+  when you need native speed.
 
 ## What you get
 
@@ -107,9 +148,10 @@ it: a release starts it for you, a shell needs
 
 ## Related
 
-- [erlang_wasm](https://github.com/benoitc/erlang_wasm): a WebAssembly runtime
-  written in Erlang, no native code. Same API style; pick it when you cannot
-  ship a NIF.
+- [erlang_wasm](https://github.com/benoitc/erlang_wasm): a pure-Erlang
+  WebAssembly runtime with the same API. Pick it when you want zero native code
+  and BEAM process isolation; pick `erlang_wasmtime` when you need near-native
+  speed.
 - [erlang-python](https://github.com/benoitc/erlang-python): the embedding
   pattern this project copies, for Python.
 

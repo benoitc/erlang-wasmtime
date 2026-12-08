@@ -67,4 +67,4 @@ there is no function per syscall in it to wrap or remove; a host function of
 yours under a WASI name still takes its place.
 """.
 -spec imports(map()) -> map().
-imports(Config) -> wasmtime_wasi_config:imports(Config).
+imports(Config) -> wasmtime_wasi_opts:imports(Config).

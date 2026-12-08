@@ -11,6 +11,7 @@
     module_exports/1,
     module_func_types/1,
     module_import_types/1,
+    component_describe/1,
     serialize/1,
     deserialize/2,
     instantiate/4,
@@ -60,6 +61,7 @@
     module_exports/1,
     module_func_types/1,
     module_import_types/1,
+    component_describe/1,
     serialize/1,
     deserialize/2,
     instantiate/4,
@@ -120,6 +122,7 @@ module_imports(_Mod) -> erlang:nif_error(not_loaded).
 module_exports(_Mod) -> erlang:nif_error(not_loaded).
 module_func_types(_Mod) -> erlang:nif_error(not_loaded).
 module_import_types(_Mod) -> erlang:nif_error(not_loaded).
+component_describe(_Mod) -> erlang:nif_error(not_loaded).
 serialize(_Mod) -> erlang:nif_error(not_loaded).
 deserialize(_Bin, _Key) -> erlang:nif_error(not_loaded).
 instantiate(_Mod, _Opts, _Ref, _Id) -> erlang:nif_error(not_loaded).

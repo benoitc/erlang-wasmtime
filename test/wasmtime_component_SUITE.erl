@@ -38,6 +38,8 @@
     wasi_network_timeout/1,
     wasi_http_grant/1,
     wasi_grants_refused/1,
+    wasi_config_store/1,
+    describe_and_check/1,
     core_accessors_refused/1,
     pooled_components/1
 ]).
@@ -47,7 +49,9 @@ all() ->
 
 groups() ->
     [
-        {modules, [parallel], [detect_and_describe, from_text, precompiled, core_accessors_refused]},
+        {modules, [parallel], [
+            detect_and_describe, from_text, precompiled, describe_and_check, core_accessors_refused
+        ]},
         {values, [parallel], [
             unsigned_integers,
             signed_integers,
@@ -79,7 +83,8 @@ groups() ->
             wasi_network_grant,
             wasi_network_timeout,
             wasi_http_grant,
-            wasi_grants_refused
+            wasi_grants_refused,
+            wasi_config_store
         ]},
         {pool, [], [pooled_components]}
     ].
@@ -667,4 +672,143 @@ host_resources_in_host_process(Config) ->
     receive
         {live, []} -> ok
     end,
+    ok.
+
+wasi_config_store(_) ->
+    ?assertError(badarg, wasmtime_wasi_config:imports(not_a_map)),
+    ?assertError(badarg, wasmtime_wasi_config:imports(#{bad_key => ~"v"})),
+    ?assertError(badarg, wasmtime_wasi_config:imports(#{~"k" => <<16#FF>>})),
+    Wat =
+        ~"""
+    (component
+      (import "wasi:config/store@0.2.0-rc.1"
+        (instance $cfg
+          (type $e (variant (case "upstream" string) (case "io" string)))
+          (export "error" (type $err (eq $e)))
+          (export "get" (func (param "key" string) (result (result (option string) (error $err)))))
+          (export "get-all" (func (result (result (list (tuple string string)) (error $err)))))))
+      (alias export $cfg "get" (func $get))
+      (alias export $cfg "get-all" (func $get_all))
+      (core module $mem
+        (memory (export "memory") 1)
+        (global $hp (mut i32) (i32.const 4096))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $hp))
+          (global.set $hp (i32.add (local.get $p) (local.get 3)))
+          (local.get $p)))
+      (core instance $mi (instantiate $mem))
+      (alias core export $mi "memory" (core memory $memory))
+      (alias core export $mi "realloc" (core func $realloc))
+      (core func $c_get (canon lower (func $get) (memory $memory) (realloc $realloc)))
+      (core func $c_all (canon lower (func $get_all) (memory $memory) (realloc $realloc)))
+      (core module $m
+        (import "env" "memory" (memory 1))
+        (import "env" "get" (func $g (param i32 i32 i32)))
+        (import "env" "all" (func $a (param i32)))
+        (func (export "read_len") (param i32 i32) (result i32)
+          (call $g (local.get 0) (local.get 1) (i32.const 64))
+          (if (result i32) (i32.load8_u (i32.const 68))
+            (then (i32.load (i32.const 76)))
+            (else (i32.const -1))))
+        (func (export "count_all") (result i32)
+          (call $a (i32.const 128))
+          (i32.load (i32.const 136))))
+      (core instance $i (instantiate $m
+        (with "env" (instance
+          (export "memory" (memory $memory))
+          (export "get" (func $c_get))
+          (export "all" (func $c_all))))))
+      (func $read_len (param "k" string) (result s32)
+        (canon lift (core func $i "read_len") (memory $memory) (realloc $realloc)))
+      (func $count_all (result u32)
+        (canon lift (core func $i "count_all")))
+      (export "read-len" (func $read_len))
+      (export "count-all" (func $count_all)))
+    """,
+    {ok, Bin} = wasmtime:wat2wasm(Wat),
+    %% Without config imports, instantiation fails with unknown_import
+    {error, #{class := link}} = wasmtime_component:instantiate(Bin, #{}),
+    Imports = wasmtime_wasi_config:imports(#{~"b" => ~"22", ~"a" => ~"1"}),
+    {ok, Inst} = wasmtime_component:instantiate(Bin, Imports),
+    try
+        {ok, 2} = wasmtime:call(Inst, ~"read-len", [~"b"]),
+        {ok, 1} = wasmtime:call(Inst, ~"read-len", [~"a"]),
+        {ok, -1} = wasmtime:call(Inst, ~"read-len", [~"missing"]),
+        {ok, 2} = wasmtime:call(Inst, ~"count-all", [])
+    after
+        ok = wasmtime:destroy(Inst)
+    end,
+    %% Also check `get-all` returns sorted pairs directly
+    #{{~"wasi:config/store", ~"get-all"} := GetAll} = Imports,
+    {ok, {ok, [{~"a", ~"1"}, {~"b", ~"22"}]}} = {ok, GetAll([])},
+    %% `config` option on wasmtime_wasi_preview2:run_command/3 accepts a map and refuses bad values
+    ?assertError(
+        badarg, wasmtime_wasi_preview2:run_command(Bin, <<>>, #{config => #{~"k" => 123}})
+    ),
+    {error, no_run_export} = wasmtime_wasi_preview2:run_command(Bin, <<>>, #{
+        config => #{~"a" => ~"1"}
+    }),
+    ok.
+
+describe_and_check(Config) ->
+    %% Error paths on non-wasm and core modules
+    {error, #{class := malformed, kind := not_wasm}} = wasmtime_component:describe(~"nope"),
+    {ok, CoreBin} = wasmtime:wat2wasm(~"(module)"),
+    {error, #{class := malformed, kind := not_a_component}} = wasmtime_component:describe(CoreBin),
+    %% Describe real component fixtures with all WIT types & resources
+    {ok, TypesBin} = file:read_file(
+        filename:join(?config(data_dir, Config), "vectors.component.wasm")
+    ),
+    {ok, #{exports := Exports, imports := Imports}} = wasmtime_component:describe(TypesBin),
+    true = is_list(Exports) andalso length(Exports) > 0,
+    true = is_list(Imports),
+    %% Prepared handle works identically
+    {ok, Prepared} = wasmtime_component:prepare(TypesBin),
+    {ok, #{exports := Exports, imports := Imports}} = wasmtime_component:describe(Prepared),
+    %% Resource component reports constructor/method/static kinds
+    {ok, ResBin} = file:read_file(
+        filename:join(?config(data_dir, Config), "counter.component.wasm")
+    ),
+    {ok, #{exports := ResExports}} = wasmtime_component:describe(ResBin),
+    Kinds = [maps:get(kind, E) || E <- ResExports],
+    true = lists:member(constructor, Kinds),
+    true = lists:member(method, Kinds),
+    %% check/2 validates WIT arguments without instantiating
+    ok = wasmtime_component:check({[u8, string, bool], none}, [255, ~"hi", true]),
+    ok = wasmtime_component:check(
+        {
+            [
+                {record, [{~"x", s32}, {~"tags", {list, string}}]},
+                {variant, [{~"a", u16}, {~"b", none}]},
+                {option, char},
+                {result, {list, u8}, string},
+                {flags, [~"r", ~"w"]},
+                {enum, [~"red", ~"blue"]},
+                {tuple, [f32, f64]},
+                {own, 0}
+            ],
+            none
+        },
+        [
+            #{~"x" => -1, ~"tags" => [~"k"]},
+            {~"b", none},
+            {some, $A},
+            {ok, <<1, 2>>},
+            [~"r"],
+            ~"red",
+            {1.5, nan},
+            1
+        ]
+    ),
+    {error, #{class := invalid, kind := bad_argument}} =
+        wasmtime_component:check({[u32, u32], u32}, [1]),
+    {error, #{class := invalid, kind := bad_argument}} =
+        wasmtime_component:check({[u8], none}, [256]),
+    {error, #{class := invalid, kind := bad_argument}} =
+        wasmtime_component:check({[string], none}, [<<16#FF>>]),
+    {error, #{class := invalid, kind := bad_argument}} =
+        wasmtime_component:check({[char], none}, [16#D800]),
+    {error, #{class := invalid, kind := bad_argument}} =
+        wasmtime_component:check({[{enum, [~"a"]}], none}, [~"b"]),
     ok.

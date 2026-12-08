@@ -398,6 +398,19 @@ static ERL_NIF_TERM nif_module_import_types(ErlNifEnv *env, int argc, const ERL_
   return list;
 }
 
+/* component_describe(Module) -> {ok, {Exports, Imports}} | {error, ...} */
+static ERL_NIF_TERM nif_component_describe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+  module_res_t *m;
+  if (!enif_get_resource(env, argv[0], module_type, (void **)&m)) return enif_make_badarg(env);
+#ifdef WASMTIME_FEATURE_COMPONENT_MODEL
+  if (!m->comp)
+    return mk_error_s(env, "malformed", "not_a_component", "a core module, not a component");
+  return component_describe(env, m);
+#else
+  return mk_error_s(env, "link", "unavailable", "this library was built without component support");
+#endif
+}
+
 /* instantiate(Module, Opts, Ref, Id) -> {ok, Handle}; result arrives as a message */
 static ERL_NIF_TERM nif_instantiate(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
   module_res_t *m;
@@ -927,6 +940,7 @@ static ErlNifFunc funcs[] = {
     {"module_exports", 1, nif_module_exports, 0},
     {"module_func_types", 1, nif_module_func_types, 0},
     {"module_import_types", 1, nif_module_import_types, 0},
+    {"component_describe", 1, nif_component_describe, 0},
     {"serialize", 1, nif_serialize, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"deserialize", 2, nif_deserialize, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"instantiate", 4, nif_instantiate, 0},

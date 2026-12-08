@@ -59,6 +59,15 @@ wat() ->
 
 artifact(#{fail := true}) ->
     {error, wasmtime_worker_error:adapter(adapter_failure, ~"told to fail", #{})};
+artifact(#{hang := true}) ->
+    timer:sleep(infinity);
+artifact(#{crash := true}) ->
+    error(artifact_crashed);
+artifact(#{bad_return := true}) ->
+    unexpected;
+artifact(#{cached := true}) ->
+    {ok, Module} = wasmtime:load({wat, wat()}),
+    {ok, #{module => Module}};
 artifact(_Opts) ->
     {ok, Module} = wasmtime:compile({wat, wat()}),
     {ok, #{module => Module}}.

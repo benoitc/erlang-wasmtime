@@ -44,6 +44,8 @@ See [scripting](scripting.md) for the options and what is not here.
     max_staged_files => 64,
     max_result_bytes => 1_048_576
 }).
+%% one adapter artifact load, at start; bounds a hanging artifact/1 callback
+-define(ARTIFACT_TIMEOUT, 30_000).
 %% one snapshot capture, at start; CPython needs more and its caller says so
 -define(CAPTURE_TIMEOUT, 60_000).
 %% How long past the deadline the worker waits for the runner, which
@@ -100,7 +102,8 @@ Start a worker for one adapter.
 
 An adapter with a snapshot capability starts its runtime here, once, and each
 request restores that image; workers with the same adapter and options share
-it. `capture_timeout` (60 s) bounds the capture. `runner_min_heap_words` and
+it. `artifact_timeout` (30 s) bounds `Adapter:artifact/1`, and `capture_timeout`
+(60 s) bounds the capture. `runner_min_heap_words` and
 `capture_min_heap_words` set a heap floor for a request's runner and for the
 capture, the adapter's own when left out; a floor over half of
 `max_heap_words` is not applied. `compiled => true` is refused: Wasmtime
@@ -261,7 +264,7 @@ init({Adapter, Opts}) ->
         ok ?= wasmtime_limits:validate(Limits),
         #{Root := Dir} ?= roots(),
         ok ?= filelib:ensure_path(Dir),
-        {ok, Artifact} ?= Adapter:artifact(Opts),
+        {ok, Artifact} ?= load_artifact(Adapter, Opts),
         Floors = floors(Adapter, Opts, Limits),
         {ok, Snapshot} ?= snapshot(Adapter, Artifact, Opts, Limits, Floors),
         {ok, #state{
@@ -291,15 +294,21 @@ ahead_of(_, #{restore_ahead := true}, _) ->
 ahead_of(_, _, _) ->
     off.
 
+load_artifact(Adapter, Opts) ->
+    Timeout = maps:get(artifact_timeout, Opts, ?ARTIFACT_TIMEOUT),
+    wasmtime_worker_capture:artifact(fun() -> Adapter:artifact(Opts) end, Timeout).
+
 options(Opts) ->
     Words = fun(N) -> is_integer(N) andalso N >= 0 end,
+    PosTimeout = fun(T) -> T =:= infinity orelse (is_integer(T) andalso T > 0) end,
     Checks = [
         {compiled, fun
             (false) -> true;
             (_) -> false
         end},
         {restore_ahead, fun is_boolean/1},
-        {capture_timeout, fun(T) -> T =:= infinity orelse (is_integer(T) andalso T > 0) end},
+        {artifact_timeout, PosTimeout},
+        {capture_timeout, PosTimeout},
         {runner_min_heap_words, Words},
         {capture_min_heap_words, Words}
     ],

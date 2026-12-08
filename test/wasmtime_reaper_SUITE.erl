@@ -12,6 +12,7 @@
     a_cleanup_past_its_time/1,
     earlier_runs_are_swept/1,
     unknown_options_are_refused/1,
+    invalid_options_are_refused/1,
     without_the_application/1
 ]).
 
@@ -26,6 +27,7 @@ all() ->
         a_cleanup_past_its_time,
         earlier_runs_are_swept,
         unknown_options_are_refused,
+        invalid_options_are_refused,
         without_the_application
     ].
 
@@ -172,6 +174,33 @@ unknown_options_are_refused(Config) ->
     ?assertNotEqual(
         nomatch, string:find(io_lib:format("~p", [Reason]), "unknown_reaper_option")
     ).
+
+invalid_options_are_refused(Config) ->
+    BadCases = [
+        {#{max_cleanup_jobs => 0}, "invalid_reaper_option"},
+        {#{max_cleanup_jobs => -1}, "invalid_reaper_option"},
+        {#{cleanup_queue_len => -1}, "invalid_reaper_option"},
+        {#{cleanup_timeout => 0}, "invalid_reaper_option"},
+        {#{cleanup_timeout => infinity}, "invalid_reaper_option"},
+        {not_a_map, "invalid_reaper_options"}
+    ],
+    lists:foreach(
+        fun({Opts, Expected}) ->
+            ok = stop_app(),
+            _ = application:load(erlang_wasmtime),
+            ok = application:set_env(
+                erlang_wasmtime, scratch_roots, #{scratch => ?config(root, Config)}
+            ),
+            ok = application:set_env(erlang_wasmtime, reaper_options, Opts),
+            {error, Reason} = application:ensure_all_started(erlang_wasmtime),
+            ?assertNotEqual(nomatch, string:find(io_lib:format("~p", [Reason]), Expected))
+        end,
+        BadCases
+    ),
+    %% zero queue length with at least one job is valid
+    ok = start_app(Config, #{max_cleanup_jobs => 1, cleanup_queue_len => 0}),
+    #{capacity := 1} = ?W:cleanup_stats(),
+    ok.
 
 %% The worker cleans up itself, before it answers.
 without_the_application(Config) ->

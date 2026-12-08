@@ -18,6 +18,13 @@ between `erlang_wasm` and `erlang_wasmtime`.
 - `wasmtime_component:describe/1` inspects a component's exported and imported
   WIT signatures without instantiating it, and `wasmtime_component:check/2`
   validates Erlang arguments against a WIT signature before calling.
+- `wasmtime_worker_reaper` now validates `reaper_options` values (refusing
+  non-maps, `max_cleanup_jobs =< 0`, `cleanup_queue_len < 0` and
+  `cleanup_timeout =< 0`) so misconfigured limits cannot stall cleanup.
+- `wasmtime_script_worker` now runs `Adapter:artifact/1` in an isolated child
+  process bounded by `artifact_timeout` (default 30 s), preventing a hanging or
+  crashing adapter from blocking worker or supervisor startup while preserving
+  module cache claims.
 - Documentation (`README.md` and `docs/erlang-wasm.md`) now compares
   `erlang_wasm` and `erlang_wasmtime` side by side, explains when to use each
   runtime, and highlights `erlang_wasmtime`'s near-native Cranelift performance.

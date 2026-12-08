@@ -39,7 +39,7 @@ Add the one you use, or both. Their modules never collide.
 {deps, [
     %% the application is `wasm`, the Hex package `erlang_wasm`
     {wasm, "0.21.0", {pkg, erlang_wasm}},
-    {erlang_wasmtime, "0.4.0"}
+    {erlang_wasmtime, "0.5.0"}
 ]}.
 ```
 

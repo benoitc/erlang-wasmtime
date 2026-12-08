@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-08)
 
 Full API parity with `erlang_wasm` 0.21.0 and clearer guidance on choosing
 between `erlang_wasm` and `erlang_wasmtime`.

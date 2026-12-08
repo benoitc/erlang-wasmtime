@@ -355,8 +355,11 @@ snapshot(Adapter, Artifact, Opts, Limits, #{capture_min_heap_words := Floor}) ->
         #{module := Module, version := Version, post_restore := Restored} ->
             Timeout = maps:get(capture_timeout, Opts, ?CAPTURE_TIMEOUT),
             Spawn = heap(Floor, Limits),
+            StorageKey = storage_key(Module, Adapter, Opts, Version),
             Build = fun() ->
-                wasmtime_worker_capture:capture(Cap, Limits, #{timeout => Timeout, spawn => Spawn})
+                capture_or_load(StorageKey, Module, Cap, Limits, #{
+                    timeout => Timeout, spawn => Spawn
+                })
             end,
             case wasmtime_worker_images:share({Adapter, Opts, Version}, Timeout, Build) of
                 {ok, Image} ->
@@ -368,6 +371,30 @@ snapshot(Adapter, Artifact, Opts, Limits, #{capture_min_heap_words := Floor}) ->
                     }};
                 {error, Error} ->
                     {error, {capture_failed, Error}}
+            end
+    end.
+
+storage_key(Module, Adapter, Opts, Version) ->
+    ModHash =
+        case wasmtime_module_cache:source(Module) of
+            {ok, Bytes, CompileOpts} ->
+                crypto:hash(sha256, term_to_binary({Bytes, CompileOpts}));
+            error ->
+                Module
+        end,
+    crypto:hash(sha256, term_to_binary({ModHash, Adapter, Opts, Version, wasmtime:version()})).
+
+capture_or_load(Key, Module, Cap, Limits, CaptureOpts) ->
+    case wasmtime_snapshot_storage:load(Key, Module) of
+        {ok, Image} ->
+            {ok, Image};
+        miss ->
+            case wasmtime_worker_capture:capture(Cap, Limits, CaptureOpts) of
+                {ok, Image} ->
+                    ok = wasmtime_snapshot_storage:store(Key, Image),
+                    {ok, Image};
+                {error, _} = Error ->
+                    Error
             end
     end.
 

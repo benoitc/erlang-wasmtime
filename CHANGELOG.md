@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-08)
+
+Wasmtime 51, WASI 0.3, component async and live streams, HTTP serving and
+custom transports, snapshot script adapters, `wasi:nn`, node memory budgets,
+host-provided memories, custom sections, cooperative core fibers, and full
+`erlang_wasm` error and API parity.
 
 - Core modules can now run multiple cooperative call stacks on one instance
   with `start_fiber/3,4`, `resume_fiber/3,4` and `drop_fiber/2`. A host

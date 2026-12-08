@@ -1,7 +1,7 @@
 {application, erlang_wasmtime, [
     {description,
         "Wasmtime bindings for Erlang: run WebAssembly natively, call Erlang from the guest"},
-    {vsn, "0.3.0"},
+    {vsn, "0.4.0"},
     {registered, [wasmtime_sup, wasmtime_module_cache, wasmtime_actor_registry]},
     {mod, {wasmtime_app, []}},
     {applications, [kernel, stdlib, crypto]},

@@ -45,7 +45,7 @@ cannot forge or read it.
 -export([host_limit/1]).
 -export([decode/1, prepare/1, instantiate/1, instantiate/2, instantiate/3]).
 -export([call/4, call_async/4, call_async/5, start_async/4, start_async/5, pump/2]).
--export([destroy/1, destroy/2, exports/1, custom_sections/1]).
+-export([destroy/1, destroy/2, exports/1, custom_sections/1, describe/1, check/2]).
 -export([drop_resource/3, import_fun/2]).
 
 -export_type([prepared/0]).
@@ -268,6 +268,89 @@ custom_sections({prepared, Mod}) ->
                 ~"custom sections require bytes or a cached component"
             )
     end.
+
+-doc """
+What a component exports and imports, with the WIT type of every function,
+read without instantiating it, as erlang_wasm's `wasm_component:describe/1`.
+
+Accepts raw component bytes or a `t:prepared/0` handle.
+""".
+-spec describe(binary() | prepared()) ->
+    {ok, #{exports := [map()], imports := [map()]}} | wasmtime:error().
+describe(<<0, "asm", 16#01, 16#00, 16#00, 16#00, _/binary>>) ->
+    wasmtime_error:new(malformed, not_a_component, ~"a core module, not a component");
+describe(Bytes) when is_binary(Bytes) ->
+    case Bytes of
+        <<0, "asm", _/binary>> ->
+            case prepare(Bytes) of
+                {ok, Prepared} ->
+                    describe(Prepared);
+                {error, not_a_component} ->
+                    wasmtime_error:new(
+                        malformed, not_a_component, ~"a core module, not a component"
+                    );
+                {error, _} = Err ->
+                    Err
+            end;
+        _ ->
+            wasmtime_error:new(malformed, not_wasm, ~"not a WebAssembly binary")
+    end;
+describe({prepared, Mod}) ->
+    case wasmtime_nif:component_describe(Mod) of
+        {ok, {RawExports, RawImports}} ->
+            {ok, #{
+                exports => [format_export(E) || E <- RawExports],
+                imports => [format_import(I) || I <- RawImports]
+            }};
+        {error, _} = Err ->
+            Err
+    end.
+
+format_export({Iface, RawName, Params, Result, Async}) ->
+    FullName =
+        case Iface of
+            none -> RawName;
+            _ -> <<Iface/binary, "#", RawName/binary>>
+        end,
+    Base = #{
+        name => FullName,
+        interface => Iface,
+        params => Params,
+        result => Result,
+        async => Async
+    },
+    maps:merge(Base, func_kind(RawName)).
+
+func_kind(<<"[constructor]", Res/binary>>) ->
+    #{kind => constructor, func => Res, resource => Res};
+func_kind(<<"[method]", Rest/binary>>) ->
+    case binary:split(Rest, ~".") of
+        [Res, Func] -> #{kind => method, func => Func, resource => Res};
+        _ -> #{kind => func, func => Rest}
+    end;
+func_kind(<<"[static]", Rest/binary>>) ->
+    case binary:split(Rest, ~".") of
+        [Res, Func] -> #{kind => static, func => Func, resource => Res};
+        _ -> #{kind => func, func => Rest}
+    end;
+func_kind(Name) ->
+    #{kind => func, func => Name}.
+
+format_import({interface, Iface, Funcs}) ->
+    #{name => Iface, kind => interface, funcs => [format_import_func(F) || F <- Funcs]};
+format_import({func, Name, FuncTuple}) ->
+    #{name => Name, kind => func, funcs => [format_import_func(FuncTuple)]}.
+
+format_import_func({_Iface, FName, Params, Result, Async}) ->
+    #{func => FName, params => Params, result => Result, async => Async}.
+
+-doc """
+Check `Args` against a WIT function signature `{Params, Result}` without
+calling a component, as erlang_wasm's `wasm_component:check/2`.
+""".
+-spec check({[term()], term()}, [term()]) -> ok | wasmtime:error().
+check({Params, _Result}, Args) ->
+    wasmtime_wit_check:check(Params, Args).
 
 -doc #{equiv => wasmtime:drop_resource(Inst, DtorExport, Handle)}.
 -spec drop_resource(wasmtime:instance(), iodata(), non_neg_integer()) -> ok | wasmtime:error().

@@ -39,6 +39,7 @@
     wasi_http_grant/1,
     wasi_grants_refused/1,
     wasi_config_store/1,
+    describe_and_check/1,
     core_accessors_refused/1,
     pooled_components/1
 ]).
@@ -48,7 +49,9 @@ all() ->
 
 groups() ->
     [
-        {modules, [parallel], [detect_and_describe, from_text, precompiled, core_accessors_refused]},
+        {modules, [parallel], [
+            detect_and_describe, from_text, precompiled, describe_and_check, core_accessors_refused
+        ]},
         {values, [parallel], [
             unsigned_integers,
             signed_integers,
@@ -746,4 +749,66 @@ wasi_config_store(_) ->
     {error, no_run_export} = wasmtime_wasi_preview2:run_command(Bin, <<>>, #{
         config => #{~"a" => ~"1"}
     }),
+    ok.
+
+describe_and_check(Config) ->
+    %% Error paths on non-wasm and core modules
+    {error, #{class := malformed, kind := not_wasm}} = wasmtime_component:describe(~"nope"),
+    {ok, CoreBin} = wasmtime:wat2wasm(~"(module)"),
+    {error, #{class := malformed, kind := not_a_component}} = wasmtime_component:describe(CoreBin),
+    %% Describe real component fixtures with all WIT types & resources
+    {ok, TypesBin} = file:read_file(
+        filename:join(?config(data_dir, Config), "vectors.component.wasm")
+    ),
+    {ok, #{exports := Exports, imports := Imports}} = wasmtime_component:describe(TypesBin),
+    true = is_list(Exports) andalso length(Exports) > 0,
+    true = is_list(Imports),
+    %% Prepared handle works identically
+    {ok, Prepared} = wasmtime_component:prepare(TypesBin),
+    {ok, #{exports := Exports, imports := Imports}} = wasmtime_component:describe(Prepared),
+    %% Resource component reports constructor/method/static kinds
+    {ok, ResBin} = file:read_file(
+        filename:join(?config(data_dir, Config), "counter.component.wasm")
+    ),
+    {ok, #{exports := ResExports}} = wasmtime_component:describe(ResBin),
+    Kinds = [maps:get(kind, E) || E <- ResExports],
+    true = lists:member(constructor, Kinds),
+    true = lists:member(method, Kinds),
+    %% check/2 validates WIT arguments without instantiating
+    ok = wasmtime_component:check({[u8, string, bool], none}, [255, ~"hi", true]),
+    ok = wasmtime_component:check(
+        {
+            [
+                {record, [{~"x", s32}, {~"tags", {list, string}}]},
+                {variant, [{~"a", u16}, {~"b", none}]},
+                {option, char},
+                {result, {list, u8}, string},
+                {flags, [~"r", ~"w"]},
+                {enum, [~"red", ~"blue"]},
+                {tuple, [f32, f64]},
+                {own, 0}
+            ],
+            none
+        },
+        [
+            #{~"x" => -1, ~"tags" => [~"k"]},
+            {~"b", none},
+            {some, $A},
+            {ok, <<1, 2>>},
+            [~"r"],
+            ~"red",
+            {1.5, nan},
+            1
+        ]
+    ),
+    {error, #{class := link, kind := argument_arity}} =
+        wasmtime_component:check({[u32, u32], u32}, [1]),
+    {error, #{class := link, kind := argument_type}} =
+        wasmtime_component:check({[u8], none}, [256]),
+    {error, #{class := link, kind := argument_type}} =
+        wasmtime_component:check({[string], none}, [<<16#FF>>]),
+    {error, #{class := link, kind := argument_type}} =
+        wasmtime_component:check({[char], none}, [16#D800]),
+    {error, #{class := link, kind := argument_type}} =
+        wasmtime_component:check({[{enum, [~"a"]}], none}, [~"b"]),
     ok.

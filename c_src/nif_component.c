@@ -884,4 +884,288 @@ ERL_NIF_TERM component_items(ErlNifEnv *env, module_res_t *m, int exports) {
   return list;
 }
 
+/* Guard against deeply nested WIT types in untrusted component binaries. */
+#define DESCRIBE_MAX_DEPTH 64
+
+typedef struct {
+  wasmtime_component_resource_type_t **items;
+  size_t len, cap;
+} res_map_t;
+
+static void res_map_free(res_map_t *rm) {
+  for (size_t i = 0; i < rm->len; i++) wasmtime_component_resource_type_delete(rm->items[i]);
+  enif_free(rm->items);
+}
+
+static size_t res_map_index(res_map_t *rm, const wasmtime_component_resource_type_t *r) {
+  for (size_t i = 0; i < rm->len; i++)
+    if (wasmtime_component_resource_type_equal(rm->items[i], r)) return i;
+  if (rm->len == rm->cap) {
+    size_t ncap = rm->cap ? rm->cap * 2 : 8;
+    wasmtime_component_resource_type_t **ni = enif_alloc(ncap * sizeof *ni);
+    if (rm->len) memcpy(ni, rm->items, rm->len * sizeof *ni);
+    enif_free(rm->items);
+    rm->items = ni;
+    rm->cap = ncap;
+  }
+  rm->items[rm->len] = wasmtime_component_resource_type_clone(r);
+  return rm->len++;
+}
+
+static ERL_NIF_TERM valtype_term(ErlNifEnv *env, res_map_t *rm,
+                                 const wasmtime_component_valtype_t *ty, int depth, int *too_deep) {
+  if (depth > DESCRIBE_MAX_DEPTH) {
+    *too_deep = 1;
+    return atom_undefined;
+  }
+  switch (ty->kind) {
+  case WASMTIME_COMPONENT_VALTYPE_BOOL: return enif_make_atom(env, "bool");
+  case WASMTIME_COMPONENT_VALTYPE_S8: return enif_make_atom(env, "s8");
+  case WASMTIME_COMPONENT_VALTYPE_S16: return enif_make_atom(env, "s16");
+  case WASMTIME_COMPONENT_VALTYPE_S32: return enif_make_atom(env, "s32");
+  case WASMTIME_COMPONENT_VALTYPE_S64: return enif_make_atom(env, "s64");
+  case WASMTIME_COMPONENT_VALTYPE_U8: return enif_make_atom(env, "u8");
+  case WASMTIME_COMPONENT_VALTYPE_U16: return enif_make_atom(env, "u16");
+  case WASMTIME_COMPONENT_VALTYPE_U32: return enif_make_atom(env, "u32");
+  case WASMTIME_COMPONENT_VALTYPE_U64: return enif_make_atom(env, "u64");
+  case WASMTIME_COMPONENT_VALTYPE_F32: return enif_make_atom(env, "f32");
+  case WASMTIME_COMPONENT_VALTYPE_F64: return enif_make_atom(env, "f64");
+  case WASMTIME_COMPONENT_VALTYPE_CHAR: return enif_make_atom(env, "char");
+  case WASMTIME_COMPONENT_VALTYPE_STRING: return enif_make_atom(env, "string");
+  case WASMTIME_COMPONENT_VALTYPE_ERROR_CONTEXT: return enif_make_atom(env, "error_context");
+  case WASMTIME_COMPONENT_VALTYPE_OWN:
+    return enif_make_tuple2(env, enif_make_atom(env, "own"),
+                            enif_make_uint64(env, res_map_index(rm, ty->of.own)));
+  case WASMTIME_COMPONENT_VALTYPE_BORROW:
+    return enif_make_tuple2(env, enif_make_atom(env, "borrow"),
+                            enif_make_uint64(env, res_map_index(rm, ty->of.borrow)));
+  case WASMTIME_COMPONENT_VALTYPE_LIST: {
+    wasmtime_component_valtype_t sub;
+    wasmtime_component_list_type_element(ty->of.list, &sub);
+    ERL_NIF_TERM t = valtype_term(env, rm, &sub, depth + 1, too_deep);
+    wasmtime_component_valtype_delete(&sub);
+    return enif_make_tuple2(env, enif_make_atom(env, "list"), t);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_OPTION: {
+    wasmtime_component_valtype_t sub;
+    wasmtime_component_option_type_ty(ty->of.option, &sub);
+    ERL_NIF_TERM t = valtype_term(env, rm, &sub, depth + 1, too_deep);
+    wasmtime_component_valtype_delete(&sub);
+    return enif_make_tuple2(env, enif_make_atom(env, "option"), t);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_RESULT: {
+    wasmtime_component_valtype_t ok_t, err_t;
+    ERL_NIF_TERM ok_term = atom_none, err_term = atom_none;
+    if (wasmtime_component_result_type_ok(ty->of.result, &ok_t)) {
+      ok_term = valtype_term(env, rm, &ok_t, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&ok_t);
+    }
+    if (wasmtime_component_result_type_err(ty->of.result, &err_t)) {
+      err_term = valtype_term(env, rm, &err_t, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&err_t);
+    }
+    return enif_make_tuple3(env, enif_make_atom(env, "result"), ok_term, err_term);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_RECORD: {
+    size_t n = wasmtime_component_record_type_field_count(ty->of.record);
+    ERL_NIF_TERM fields = enif_make_list(env, 0);
+    for (size_t i = n; i > 0; i--) {
+      const char *fn;
+      size_t fl;
+      wasmtime_component_valtype_t ft;
+      if (!wasmtime_component_record_type_field_nth(ty->of.record, i - 1, &fn, &fl, &ft)) continue;
+      ERL_NIF_TERM vt = valtype_term(env, rm, &ft, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&ft);
+      fields = enif_make_list_cell(env, enif_make_tuple2(env, mk_binary(env, fn, fl), vt), fields);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "record"), fields);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_TUPLE: {
+    size_t n = wasmtime_component_tuple_type_types_count(ty->of.tuple);
+    ERL_NIF_TERM elems = enif_make_list(env, 0);
+    for (size_t i = n; i > 0; i--) {
+      wasmtime_component_valtype_t et;
+      if (!wasmtime_component_tuple_type_types_nth(ty->of.tuple, i - 1, &et)) continue;
+      ERL_NIF_TERM vt = valtype_term(env, rm, &et, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&et);
+      elems = enif_make_list_cell(env, vt, elems);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "tuple"), elems);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_VARIANT: {
+    size_t n = wasmtime_component_variant_type_case_count(ty->of.variant);
+    ERL_NIF_TERM cases = enif_make_list(env, 0);
+    for (size_t i = n; i > 0; i--) {
+      const char *cn;
+      size_t cl;
+      bool has_p = false;
+      wasmtime_component_valtype_t pt;
+      if (!wasmtime_component_variant_type_case_nth(ty->of.variant, i - 1, &cn, &cl, &has_p, &pt))
+        continue;
+      ERL_NIF_TERM payload = atom_none;
+      if (has_p) {
+        payload = valtype_term(env, rm, &pt, depth + 1, too_deep);
+        wasmtime_component_valtype_delete(&pt);
+      }
+      cases =
+          enif_make_list_cell(env, enif_make_tuple2(env, mk_binary(env, cn, cl), payload), cases);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "variant"), cases);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_ENUM: {
+    size_t n = wasmtime_component_enum_type_names_count(ty->of.enum_);
+    ERL_NIF_TERM names = enif_make_list(env, 0);
+    for (size_t i = n; i > 0; i--) {
+      const char *en;
+      size_t el;
+      if (!wasmtime_component_enum_type_names_nth(ty->of.enum_, i - 1, &en, &el)) continue;
+      names = enif_make_list_cell(env, mk_binary(env, en, el), names);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "enum"), names);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_FLAGS: {
+    size_t n = wasmtime_component_flags_type_names_count(ty->of.flags);
+    ERL_NIF_TERM names = enif_make_list(env, 0);
+    for (size_t i = n; i > 0; i--) {
+      const char *fn;
+      size_t fl;
+      if (!wasmtime_component_flags_type_names_nth(ty->of.flags, i - 1, &fn, &fl)) continue;
+      names = enif_make_list_cell(env, mk_binary(env, fn, fl), names);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "flags"), names);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_FUTURE: {
+    wasmtime_component_valtype_t sub;
+    ERL_NIF_TERM inner = atom_none;
+    if (wasmtime_component_future_type_ty(ty->of.future, &sub)) {
+      inner = valtype_term(env, rm, &sub, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&sub);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "future"), inner);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_STREAM: {
+    wasmtime_component_valtype_t sub;
+    ERL_NIF_TERM inner = atom_none;
+    if (wasmtime_component_stream_type_ty(ty->of.stream, &sub)) {
+      inner = valtype_term(env, rm, &sub, depth + 1, too_deep);
+      wasmtime_component_valtype_delete(&sub);
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "stream"), inner);
+  }
+  case WASMTIME_COMPONENT_VALTYPE_MAP: {
+    wasmtime_component_valtype_t kt, vt;
+    wasmtime_component_map_type_key(ty->of.map, &kt);
+    wasmtime_component_map_type_value(ty->of.map, &vt);
+    ERL_NIF_TERM kterm = valtype_term(env, rm, &kt, depth + 1, too_deep);
+    ERL_NIF_TERM vterm = valtype_term(env, rm, &vt, depth + 1, too_deep);
+    wasmtime_component_valtype_delete(&kt);
+    wasmtime_component_valtype_delete(&vt);
+    return enif_make_tuple3(env, enif_make_atom(env, "map"), kterm, vterm);
+  }
+  default: return atom_undefined;
+  }
+}
+
+static ERL_NIF_TERM functype_tuple(ErlNifEnv *env, res_map_t *rm,
+                                   const wasmtime_component_func_type_t *ft, ERL_NIF_TERM iface,
+                                   const char *fname, size_t flen, int *too_deep) {
+  size_t np = wasmtime_component_func_type_param_count(ft);
+  ERL_NIF_TERM params = enif_make_list(env, 0);
+  for (size_t i = np; i > 0; i--) {
+    const char *pn;
+    size_t pl;
+    wasmtime_component_valtype_t pt;
+    if (!wasmtime_component_func_type_param_nth(ft, i - 1, &pn, &pl, &pt)) continue;
+    ERL_NIF_TERM vt = valtype_term(env, rm, &pt, 0, too_deep);
+    wasmtime_component_valtype_delete(&pt);
+    params = enif_make_list_cell(env, enif_make_tuple2(env, mk_binary(env, pn, pl), vt), params);
+  }
+  wasmtime_component_valtype_t rt;
+  ERL_NIF_TERM res = atom_none;
+  if (wasmtime_component_func_type_result(ft, &rt)) {
+    res = valtype_term(env, rm, &rt, 0, too_deep);
+    wasmtime_component_valtype_delete(&rt);
+  }
+  ERL_NIF_TERM is_async = wasmtime_component_func_type_async(ft) ? atom_true : atom_false;
+  return enif_make_tuple5(env, iface, mk_binary(env, fname, flen), params, res, is_async);
+}
+
+ERL_NIF_TERM component_describe(ErlNifEnv *env, module_res_t *m) {
+  wasm_engine_t *engine = m->engine->engine;
+  wasmtime_component_type_t *ct = wasmtime_component_type(m->comp);
+  res_map_t rm = {NULL, 0, 0};
+  int too_deep = 0;
+
+  size_t ne = wasmtime_component_type_export_count(ct, engine);
+  ERL_NIF_TERM exports = enif_make_list(env, 0);
+  for (size_t i = ne; i > 0; i--) {
+    const char *name;
+    size_t len;
+    wasmtime_component_item_t item;
+    if (!export_nth(ct, engine, i - 1, &name, &len, &item)) continue;
+    if (item.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC) {
+      ERL_NIF_TERM f =
+          functype_tuple(env, &rm, item.of.component_func, atom_none, name, len, &too_deep);
+      exports = enif_make_list_cell(env, f, exports);
+    } else if (item.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_INSTANCE) {
+      ERL_NIF_TERM iface = mk_binary(env, name, len);
+      const wasmtime_component_instance_type_t *it = item.of.component_instance;
+      size_t nf = wasmtime_component_instance_type_export_count(it, engine);
+      for (size_t j = nf; j > 0; j--) {
+        const char *fname;
+        size_t flen;
+        wasmtime_component_item_t fitem;
+        if (!instance_export_nth(it, engine, j - 1, &fname, &flen, &fitem)) continue;
+        if (fitem.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC) {
+          ERL_NIF_TERM f =
+              functype_tuple(env, &rm, fitem.of.component_func, iface, fname, flen, &too_deep);
+          exports = enif_make_list_cell(env, f, exports);
+        }
+        wasmtime_component_item_delete(&fitem);
+      }
+    }
+    wasmtime_component_item_delete(&item);
+  }
+
+  size_t ni = wasmtime_component_type_import_count(ct, engine);
+  ERL_NIF_TERM imports = enif_make_list(env, 0);
+  for (size_t i = ni; i > 0; i--) {
+    const char *name;
+    size_t len;
+    wasmtime_component_item_t item;
+    if (!import_nth(ct, engine, i - 1, &name, &len, &item)) continue;
+    if (item.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC) {
+      ERL_NIF_TERM f =
+          functype_tuple(env, &rm, item.of.component_func, atom_none, name, len, &too_deep);
+      imports = enif_make_list_cell(
+          env, enif_make_tuple3(env, atom_func, mk_binary(env, name, len), f), imports);
+    } else if (item.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_INSTANCE) {
+      ERL_NIF_TERM iface = mk_binary(env, name, len);
+      const wasmtime_component_instance_type_t *it = item.of.component_instance;
+      size_t nf = wasmtime_component_instance_type_export_count(it, engine);
+      ERL_NIF_TERM funcs = enif_make_list(env, 0);
+      for (size_t j = nf; j > 0; j--) {
+        const char *fname;
+        size_t flen;
+        wasmtime_component_item_t fitem;
+        if (!instance_export_nth(it, engine, j - 1, &fname, &flen, &fitem)) continue;
+        if (fitem.kind == WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC) {
+          ERL_NIF_TERM f =
+              functype_tuple(env, &rm, fitem.of.component_func, iface, fname, flen, &too_deep);
+          funcs = enif_make_list_cell(env, f, funcs);
+        }
+        wasmtime_component_item_delete(&fitem);
+      }
+      imports = enif_make_list_cell(
+          env, enif_make_tuple3(env, enif_make_atom(env, "interface"), iface, funcs), imports);
+    }
+    wasmtime_component_item_delete(&item);
+  }
+
+  res_map_free(&rm);
+  wasmtime_component_type_delete(ct);
+  if (too_deep) return mk_error_s(env, "malformed", "type_too_deep", "component type is too deep");
+  return enif_make_tuple2(env, atom_ok, enif_make_tuple2(env, exports, imports));
+}
+
 #endif

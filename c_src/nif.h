@@ -575,6 +575,7 @@ void ends_free(instance_t *inst);
 void note_cancel(instance_t *inst, const wasmtime_error_t *e);
 ERL_NIF_TERM serve_component(instance_t *inst, req_t *req, ERL_NIF_TERM request, ErlNifEnv *out);
 ERL_NIF_TERM component_items(ErlNifEnv *env, module_res_t *m, int exports);
+ERL_NIF_TERM component_describe(ErlNifEnv *env, module_res_t *m);
 wasmtime_error_t *component_host_callback(void *envp, wasmtime_context_t *ctx,
                                           const wasmtime_component_func_type_t *ty,
                                           wasmtime_component_val_t *args, size_t nargs,
